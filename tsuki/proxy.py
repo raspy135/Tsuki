@@ -1,0 +1,661 @@
+"""Zero-dependency transparent OpenAI-compatible waking-log proxy for Tsuki.
+
+Forwards all HTTP requests to an upstream local LLM server (SmallTide, vLLM, SGLang,
+llama-server, Ollama, Strata) with <1 ms streaming latency while recording structured
+JSONL trajectories and automatic RLVR / dream signals (retries, client aborts,
+hit_max_tokens, tool errors, loop suspects, TTFT, tok/s) to `data/waking_logs/`.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import http.client
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+import uuid
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+})
+
+LOGGED_PATHS = frozenset({
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/chat/completions",
+    "/completions",
+})
+
+TOOL_ERROR_RE = re.compile(
+    r"(traceback \(most recent call last\)|\berror\b[:\s]|\bexception\b[:\s]|"
+    r"\bfailed\b|\bexit code [1-9]|\bsyntaxerror\b|\btypeerror\b|\bcommand exited with code [1-9])",
+    re.IGNORECASE,
+)
+
+
+def _now_utc_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _today_local() -> str:
+    return _dt.datetime.now().strftime("%Y-%m-%d")
+
+
+def _detect_loop_suspect(text: str) -> bool:
+    """Fast heuristic flag for verbatim or paragraph repetition loops."""
+    if len(text) < 240:
+        return False
+    # 1. Exact repeated non-trivial lines (>= 40 chars repeated >= 4 times)
+    line_counts: dict[str, int] = {}
+    for raw in text.splitlines():
+        s = raw.strip()
+        if len(s) >= 40:
+            c = line_counts.get(s, 0) + 1
+            if c >= 4:
+                return True
+            line_counts[s] = c
+    # 2. Trailing 80-char window repeated >= 4 times in the tail 4096 chars
+    tail = text[-4096:]
+    if len(tail) >= 320:
+        needle = tail[-100:-20]
+        if len(needle.strip()) >= 40 and tail.count(needle) >= 4:
+            return True
+    return False
+
+
+def _prompt_fingerprint(req_json: dict[str, Any]) -> str:
+    """Hashes the logical prompt (messages/prompt + model) to detect immediate retries."""
+    h = hashlib.sha256()
+    model = str(req_json.get("model") or "")
+    h.update(model.encode("utf-8", errors="ignore"))
+    h.update(b"\0")
+    if isinstance(req_json.get("messages"), list):
+        # Hash all messages so exact regenerate/retry matches; ignore volatile fields like stream/seed
+        payload = json.dumps(req_json["messages"], sort_keys=True, ensure_ascii=False)
+        h.update(payload.encode("utf-8", errors="ignore"))
+    elif "prompt" in req_json:
+        h.update(str(req_json["prompt"]).encode("utf-8", errors="ignore"))
+    return h.hexdigest()[:24]
+
+
+def _has_tool_error_in_prompt(req_json: dict[str, Any]) -> bool:
+    msgs = req_json.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    # Check the last 2 messages (typical position of recent tool output)
+    for m in msgs[-2:]:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        content = m.get("content")
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        if role == "tool" and TOOL_ERROR_RE.search(text or ""):
+            return True
+    return False
+
+
+@dataclass
+class ProxyState:
+    upstream_url: str
+    log_dir: Path
+    redact_patterns: list[re.Pattern[str]] = field(default_factory=list)
+    retry_window_secs: float = 600.0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    recent_prompts: dict[str, tuple[float, str]] = field(default_factory=dict)
+    stats: dict[str, Any] = field(default_factory=lambda: {
+        "started_at": _now_utc_iso(),
+        "total_logged": 0,
+        "streaming": 0,
+        "non_streaming": 0,
+        "client_aborts": 0,
+        "retries": 0,
+        "hit_max_tokens": 0,
+        "loop_suspects": 0,
+        "tool_turns": 0,
+        "tool_error_recoveries": 0,
+        "upstream_errors": 0,
+    })
+
+    def __post_init__(self) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        parsed = urllib.parse.urlparse(self.upstream_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid upstream URL: {self.upstream_url}")
+        self.upstream_scheme = parsed.scheme
+        self.upstream_host = parsed.hostname
+        self.upstream_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.upstream_base_path = parsed.path.rstrip("/")
+
+    def open_upstream(self, timeout: float = 600.0) -> http.client.HTTPConnection:
+        if self.upstream_scheme == "https":
+            return http.client.HTTPSConnection(self.upstream_host, self.upstream_port, timeout=timeout)
+        return http.client.HTTPConnection(self.upstream_host, self.upstream_port, timeout=timeout)
+
+    def _redact_obj(self, obj: Any) -> Any:
+        if not self.redact_patterns:
+            return obj
+        if isinstance(obj, str):
+            out = obj
+            for pat in self.redact_patterns:
+                out = pat.sub("[REDACTED]", out)
+            return out
+        if isinstance(obj, list):
+            return [self._redact_obj(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: self._redact_obj(v) for k, v in obj.items()}
+        return obj
+
+    def check_and_record_prompt(self, fp: str, turn_id: str) -> str | None:
+        now = time.time()
+        with self.lock:
+            # Prune stale entries
+            cutoff = now - self.retry_window_secs
+            stale = [k for k, (t, _) in self.recent_prompts.items() if t < cutoff]
+            for k in stale:
+                del self.recent_prompts[k]
+            prev = self.recent_prompts.get(fp)
+            self.recent_prompts[fp] = (now, turn_id)
+            return prev[1] if prev is not None else None
+
+    def append_record(self, record: dict[str, Any]) -> Path:
+        clean = self._redact_obj(record)
+        line = json.dumps(clean, ensure_ascii=False) + "\n"
+        sig = record.get("signals") or {}
+        with self.lock:
+            out_path = self.log_dir / f"{_today_local()}.jsonl"
+            with out_path.open("a", encoding="utf-8") as f:
+                f.write(line)
+            st = self.stats
+            st["total_logged"] += 1
+            if record.get("stream"):
+                st["streaming"] += 1
+            else:
+                st["non_streaming"] += 1
+            if sig.get("client_aborted"):
+                st["client_aborts"] += 1
+            if sig.get("is_retry"):
+                st["retries"] += 1
+            if sig.get("hit_max_tokens"):
+                st["hit_max_tokens"] += 1
+            if sig.get("has_loop_suspect"):
+                st["loop_suspects"] += 1
+            if sig.get("has_tool_calls"):
+                st["tool_turns"] += 1
+            if sig.get("tool_error_in_prompt"):
+                st["tool_error_recoveries"] += 1
+            if int(record.get("http_status") or 0) >= 400:
+                st["upstream_errors"] += 1
+            return out_path
+
+
+class _SSEAccumulator:
+    """Reconstructs full assistant text, reasoning, tool_calls, usage & finish_reason from OpenAI SSE."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self.content_parts: list[str] = []
+        self.reasoning_parts: list[str] = []
+        self.tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+        self.finish_reason: str | None = None
+        self.usage: dict[str, Any] | None = None
+        self.model: str | None = None
+        self.chunk_count: int = 0
+
+    def feed(self, raw: bytes) -> None:
+        self._buf.extend(raw)
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl < 0:
+                break
+            line = bytes(self._buf[:nl]).decode("utf-8", errors="replace").strip()
+            del self._buf[: nl + 1]
+            self._parse_line(line)
+
+    def finish(self) -> None:
+        if self._buf:
+            line = bytes(self._buf).decode("utf-8", errors="replace").strip()
+            self._buf.clear()
+            self._parse_line(line)
+
+    def _parse_line(self, line: str) -> None:
+        if not line.startswith("data:"):
+            return
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            return
+        try:
+            obj = json.loads(payload)
+        except Exception:
+            return
+        self.chunk_count += 1
+        if obj.get("model") and not self.model:
+            self.model = str(obj["model"])
+        if isinstance(obj.get("usage"), dict):
+            self.usage = obj["usage"]
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return
+        c0 = choices[0]
+        if not isinstance(c0, dict):
+            return
+        if c0.get("finish_reason") is not None:
+            self.finish_reason = str(c0["finish_reason"])
+        # Chat completions delta
+        delta = c0.get("delta")
+        if isinstance(delta, dict):
+            if isinstance(delta.get("content"), str):
+                self.content_parts.append(delta["content"])
+            rc = delta.get("reasoning_content")
+            if rc is None:
+                rc = delta.get("reasoning")
+            if isinstance(rc, str):
+                self.reasoning_parts.append(rc)
+            tcs = delta.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = int(tc.get("index", len(self.tool_calls_by_idx)))
+                    slot = self.tool_calls_by_idx.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    if tc.get("type"):
+                        slot["type"] = str(tc["type"])
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        if fn.get("name"):
+                            slot["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["function"]["arguments"] += str(fn["arguments"])
+        # Legacy /v1/completions text
+        elif isinstance(c0.get("text"), str):
+            self.content_parts.append(c0["text"])
+
+    def to_response_dict(self) -> dict[str, Any]:
+        tool_calls = [self.tool_calls_by_idx[k] for k in sorted(self.tool_calls_by_idx)]
+        return {
+            "model": self.model,
+            "content": "".join(self.content_parts),
+            "reasoning_content": "".join(self.reasoning_parts),
+            "tool_calls": tool_calls,
+            "finish_reason": self.finish_reason,
+            "usage": self.usage,
+            "sse_chunks": self.chunk_count,
+        }
+
+
+def _extract_non_stream_response(raw_body: bytes) -> dict[str, Any]:
+    try:
+        obj = json.loads(raw_body.decode("utf-8", errors="replace"))
+    except Exception:
+        return {"raw_error": raw_body[:512].decode("utf-8", errors="replace")}
+    if not isinstance(obj, dict):
+        return {"raw": obj}
+    choices = obj.get("choices")
+    content = ""
+    reasoning = ""
+    tool_calls: list[Any] = []
+    finish_reason = None
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        c0 = choices[0]
+        finish_reason = c0.get("finish_reason")
+        msg = c0.get("message")
+        if isinstance(msg, dict):
+            content = msg.get("content") or ""
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+            if isinstance(msg.get("tool_calls"), list):
+                tool_calls = msg["tool_calls"]
+        elif isinstance(c0.get("text"), str):
+            content = c0["text"]
+    return {
+        "model": obj.get("model"),
+        "content": content,
+        "reasoning_content": reasoning,
+        "tool_calls": tool_calls,
+        "finish_reason": finish_reason,
+        "usage": obj.get("usage"),
+    }
+
+
+def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
+    class TsukiProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            # Keep stdout quiet except structured Tsuki capture summaries.
+            return
+
+        def _read_request_body(self) -> bytes:
+            cl = self.headers.get("Content-Length")
+            if cl is not None:
+                try:
+                    n = int(cl)
+                except ValueError:
+                    n = 0
+                return self.rfile.read(n) if n > 0 else b""
+            # Handle chunked request body if a client ever sends one
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                out = bytearray()
+                while True:
+                    sz_line = self.rfile.readline()
+                    if not sz_line:
+                        break
+                    sz = int(sz_line.split(b";", 1)[0].strip(), 16)
+                    if sz == 0:
+                        self.rfile.readline()
+                        break
+                    out.extend(self.rfile.read(sz))
+                    self.rfile.readline()
+                return bytes(out)
+            return b""
+
+        def _forward_headers(self, body_len: int) -> dict[str, str]:
+            hdrs: dict[str, str] = {}
+            for k, v in self.headers.items():
+                if k.lower() in HOP_BY_HOP_HEADERS:
+                    continue
+                if k.lower() == "content-length":
+                    continue
+                hdrs[k] = v
+            if body_len > 0 or self.command in ("POST", "PUT", "PATCH"):
+                hdrs["Content-Length"] = str(body_len)
+            hdrs["Connection"] = "close"
+            return hdrs
+
+        def _handle_tsuki_stats(self) -> None:
+            with state.lock:
+                payload = {
+                    **state.stats,
+                    "upstream": state.upstream_url,
+                    "log_dir": str(state.log_dir),
+                    "today_log": str(state.log_dir / f"{_today_local()}.jsonl"),
+                }
+            data = json.dumps(payload, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+
+        def _proxy(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            clean_path = parsed.path
+            if self.command == "GET" and clean_path == "/tsuki/stats":
+                self._handle_tsuki_stats()
+                return
+
+            body = self._read_request_body()
+            should_log = self.command == "POST" and clean_path in LOGGED_PATHS
+            req_json: dict[str, Any] | None = None
+            if should_log and body:
+                try:
+                    parsed_req = json.loads(body.decode("utf-8", errors="replace"))
+                    if isinstance(parsed_req, dict):
+                        req_json = parsed_req
+                except Exception:
+                    req_json = None
+
+            upstream_path = f"{state.upstream_base_path}{self.path}"
+            if not upstream_path.startswith("/"):
+                upstream_path = "/" + upstream_path
+
+            t0 = time.perf_counter()
+            turn_id = uuid.uuid4().hex[:16]
+            retry_of: str | None = None
+            if should_log and req_json is not None:
+                fp = _prompt_fingerprint(req_json)
+                retry_of = state.check_and_record_prompt(fp, turn_id)
+
+            conn: http.client.HTTPConnection | None = None
+            try:
+                conn = state.open_upstream(timeout=600.0)
+                conn.request(self.command, upstream_path, body=body, headers=self._forward_headers(len(body)))
+                up_resp = conn.getresponse()
+            except Exception as exc:
+                err = json.dumps({"error": {"message": f"tsuki upstream error: {exc}", "type": "proxy_error"}}).encode("utf-8")
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(err)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                return
+
+            ctype = (up_resp.getheader("Content-Type") or "").lower()
+            is_sse = "text/event-stream" in ctype or bool(req_json and req_json.get("stream"))
+            status = up_resp.status
+
+            try:
+                if is_sse:
+                    self.send_response(status, up_resp.reason)
+                    for k, v in up_resp.getheaders():
+                        kl = k.lower()
+                        if kl in HOP_BY_HOP_HEADERS or kl == "content-length":
+                            continue
+                        self.send_header(k, v)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    acc = _SSEAccumulator() if should_log else None
+                    first_byte_t: float | None = None
+                    client_aborted = False
+                    while True:
+                        chunk = up_resp.read1(4096)
+                        if not chunk:
+                            break
+                        if first_byte_t is None:
+                            first_byte_t = time.perf_counter()
+                        if acc is not None:
+                            acc.feed(chunk)
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                            client_aborted = True
+                            break
+
+                    total_ms = (time.perf_counter() - t0) * 1000.0
+                    ttft_ms = ((first_byte_t - t0) * 1000.0) if first_byte_t is not None else total_ms
+                    if should_log and acc is not None:
+                        acc.finish()
+                        resp_dict = acc.to_response_dict()
+                        self._write_log(
+                            turn_id=turn_id,
+                            clean_path=clean_path,
+                            req_json=req_json or {},
+                            resp_dict=resp_dict,
+                            http_status=status,
+                            stream=True,
+                            ttft_ms=ttft_ms,
+                            total_ms=total_ms,
+                            client_aborted=client_aborted,
+                            retry_of=retry_of,
+                        )
+                else:
+                    raw_resp = up_resp.read()
+                    total_ms = (time.perf_counter() - t0) * 1000.0
+                    self.send_response(status, up_resp.reason)
+                    for k, v in up_resp.getheaders():
+                        kl = k.lower()
+                        if kl in HOP_BY_HOP_HEADERS or kl == "content-length":
+                            continue
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(raw_resp)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    client_aborted = False
+                    try:
+                        self.wfile.write(raw_resp)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        client_aborted = True
+                    if should_log:
+                        resp_dict = _extract_non_stream_response(raw_resp)
+                        self._write_log(
+                            turn_id=turn_id,
+                            clean_path=clean_path,
+                            req_json=req_json or {},
+                            resp_dict=resp_dict,
+                            http_status=status,
+                            stream=False,
+                            ttft_ms=total_ms,
+                            total_ms=total_ms,
+                            client_aborted=client_aborted,
+                            retry_of=retry_of,
+                        )
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        def _write_log(
+            self,
+            *,
+            turn_id: str,
+            clean_path: str,
+            req_json: dict[str, Any],
+            resp_dict: dict[str, Any],
+            http_status: int,
+            stream: bool,
+            ttft_ms: float,
+            total_ms: float,
+            client_aborted: bool,
+            retry_of: str | None,
+        ) -> None:
+            content = str(resp_dict.get("content") or "")
+            reasoning = str(resp_dict.get("reasoning_content") or "")
+            tool_calls = resp_dict.get("tool_calls") or []
+            finish_reason = resp_dict.get("finish_reason")
+            usage = resp_dict.get("usage") if isinstance(resp_dict.get("usage"), dict) else {}
+            comp_toks = int(usage.get("completion_tokens") or 0)
+            decode_secs = max((total_ms - ttft_ms) / 1000.0, 1e-6) if stream else max(total_ms / 1000.0, 1e-6)
+            tok_s = round(comp_toks / decode_secs, 2) if comp_toks > 0 else None
+
+            loop_suspect = _detect_loop_suspect(reasoning) or _detect_loop_suspect(content)
+            tool_err_in_prompt = _has_tool_error_in_prompt(req_json)
+
+            signals = {
+                "ttft_ms": round(ttft_ms, 1),
+                "total_ms": round(total_ms, 1),
+                "tok_per_sec": tok_s,
+                "client_aborted": client_aborted,
+                "hit_max_tokens": finish_reason == "length",
+                "has_tool_calls": len(tool_calls) > 0,
+                "tool_call_count": len(tool_calls),
+                "is_retry": retry_of is not None,
+                "retry_of_id": retry_of,
+                "has_loop_suspect": loop_suspect,
+                "tool_error_in_prompt": tool_err_in_prompt,
+            }
+            record = {
+                "ts": _now_utc_iso(),
+                "id": turn_id,
+                "path": clean_path,
+                "upstream": state.upstream_url,
+                "stream": stream,
+                "http_status": http_status,
+                "request": req_json,
+                "response": resp_dict,
+                "signals": signals,
+            }
+            out_path = state.append_record(record)
+            flags = []
+            if client_aborted:
+                flags.append("ABORT")
+            if retry_of:
+                flags.append(f"RETRY({retry_of[:6]})")
+            if finish_reason == "length":
+                flags.append("MAX_TOK")
+            if loop_suspect:
+                flags.append("LOOP?")
+            if tool_calls:
+                flags.append(f"TOOLS={len(tool_calls)}")
+            if tool_err_in_prompt:
+                flags.append("TOOL_ERR_RECOVERY")
+            flag_str = f" [{' '.join(flags)}]" if flags else ""
+            print(
+                f"[tsuki-proxy] {turn_id[:8]} {clean_path} status={http_status} "
+                f"stream={stream} tok={comp_toks} ttft={ttft_ms:.0f}ms total={total_ms:.0f}ms"
+                f"{flag_str} -> {out_path.name}",
+                flush=True,
+            )
+
+        def do_GET(self) -> None:
+            self._proxy()
+
+        def do_POST(self) -> None:
+            self._proxy()
+
+        def do_PUT(self) -> None:
+            self._proxy()
+
+        def do_DELETE(self) -> None:
+            self._proxy()
+
+        def do_OPTIONS(self) -> None:
+            self._proxy()
+
+    return TsukiProxyHandler
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def serve_proxy(
+    listen: str = "127.0.0.1:8001",
+    upstream: str = "http://127.0.0.1:8000",
+    log_dir: str | Path = "data/waking_logs",
+    redact: list[str] | None = None,
+) -> None:
+    if ":" in listen:
+        host, port_s = listen.rsplit(":", 1)
+        port = int(port_s)
+    else:
+        host, port = listen, 8001
+
+    patterns = [re.compile(p) for p in (redact or []) if p]
+    state = ProxyState(
+        upstream_url=upstream,
+        log_dir=Path(log_dir).resolve(),
+        redact_patterns=patterns,
+    )
+    server = ReusableThreadingHTTPServer((host, port), _make_handler(state))
+    print(f"[tsuki-proxy] Listening on http://{host}:{port} -> upstream {upstream}", flush=True)
+    print(f"[tsuki-proxy] Waking logs -> {state.log_dir}", flush=True)
+    print(f"[tsuki-proxy] Live stats  -> http://{host}:{port}/tsuki/stats", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[tsuki-proxy] Shutting down cleanly.", flush=True)
+    finally:
+        server.server_close()
