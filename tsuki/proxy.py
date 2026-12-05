@@ -2,8 +2,8 @@
 
 Forwards all HTTP requests to an upstream local LLM server (SmallTide, vLLM, SGLang,
 llama-server, Ollama, Strata) with <1 ms streaming latency while recording structured
-JSONL trajectories and automatic RLVR / dream signals (retries, client aborts,
-hit_max_tokens, tool errors, loop suspects, TTFT, tok/s) to `data/waking_logs/`.
+per-user JSONL trajectories and automatic RLVR / dream signals (retries, client aborts,
+hit_max_tokens, tool errors, loop suspects, TTFT, tok/s) to `data/waking_logs/<user>/`.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ import datetime as _dt
 import hashlib
 import http.client
 import json
-import os
 import re
 import threading
 import time
@@ -42,6 +41,23 @@ LOGGED_PATHS = frozenset({
     "/completions",
 })
 
+PLACEHOLDER_KEYS = frozenset({
+    "",
+    "none",
+    "null",
+    "empty",
+    "dummy",
+    "local",
+    "ollama",
+    "smalltide",
+    "sk-no-key-required",
+    "sk-local",
+    "not-needed",
+    "no-key",
+})
+
+SAFE_USER_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
 TOOL_ERROR_RE = re.compile(
     r"(traceback \(most recent call last\)|\berror\b[:\s]|\bexception\b[:\s]|"
     r"\bfailed\b|\bexit code [1-9]|\bsyntaxerror\b|\btypeerror\b|\bcommand exited with code [1-9])",
@@ -57,11 +73,15 @@ def _today_local() -> str:
     return _dt.datetime.now().strftime("%Y-%m-%d")
 
 
+def _sanitize_user(raw: str) -> str:
+    cleaned = SAFE_USER_RE.sub("_", raw.strip()).strip("._-")
+    return (cleaned[:48] or "unknown").lower()
+
+
 def _detect_loop_suspect(text: str) -> bool:
     """Fast heuristic flag for verbatim or paragraph repetition loops."""
     if len(text) < 240:
         return False
-    # 1. Exact repeated non-trivial lines (>= 40 chars repeated >= 4 times)
     line_counts: dict[str, int] = {}
     for raw in text.splitlines():
         s = raw.strip()
@@ -70,7 +90,6 @@ def _detect_loop_suspect(text: str) -> bool:
             if c >= 4:
                 return True
             line_counts[s] = c
-    # 2. Trailing 80-char window repeated >= 4 times in the tail 4096 chars
     tail = text[-4096:]
     if len(tail) >= 320:
         needle = tail[-100:-20]
@@ -86,7 +105,6 @@ def _prompt_fingerprint(req_json: dict[str, Any]) -> str:
     h.update(model.encode("utf-8", errors="ignore"))
     h.update(b"\0")
     if isinstance(req_json.get("messages"), list):
-        # Hash all messages so exact regenerate/retry matches; ignore volatile fields like stream/seed
         payload = json.dumps(req_json["messages"], sort_keys=True, ensure_ascii=False)
         h.update(payload.encode("utf-8", errors="ignore"))
     elif "prompt" in req_json:
@@ -98,7 +116,6 @@ def _has_tool_error_in_prompt(req_json: dict[str, Any]) -> bool:
     msgs = req_json.get("messages")
     if not isinstance(msgs, list) or not msgs:
         return False
-    # Check the last 2 messages (typical position of recent tool output)
     for m in msgs[-2:]:
         if not isinstance(m, dict):
             continue
@@ -115,12 +132,16 @@ class ProxyState:
     upstream_url: str
     log_dir: Path
     redact_patterns: list[re.Pattern[str]] = field(default_factory=list)
+    user_keys: dict[str, str] = field(default_factory=dict)
+    log_users: set[str] | None = None
+    ignore_users: set[str] = field(default_factory=set)
     retry_window_secs: float = 600.0
     lock: threading.Lock = field(default_factory=threading.Lock)
-    recent_prompts: dict[str, tuple[float, str]] = field(default_factory=dict)
+    recent_prompts: dict[tuple[str, str], tuple[float, str]] = field(default_factory=dict)
     stats: dict[str, Any] = field(default_factory=lambda: {
         "started_at": _now_utc_iso(),
         "total_logged": 0,
+        "skipped_by_policy": 0,
         "streaming": 0,
         "non_streaming": 0,
         "client_aborts": 0,
@@ -130,6 +151,7 @@ class ProxyState:
         "tool_turns": 0,
         "tool_error_recoveries": 0,
         "upstream_errors": 0,
+        "by_user": {},
     })
 
     def __post_init__(self) -> None:
@@ -147,6 +169,50 @@ class ProxyState:
             return http.client.HTTPSConnection(self.upstream_host, self.upstream_port, timeout=timeout)
         return http.client.HTTPConnection(self.upstream_host, self.upstream_port, timeout=timeout)
 
+    def resolve_user(self, headers: Any, req_json: dict[str, Any] | None, client_ip: str) -> tuple[str, str]:
+        """Resolves `(user_id, source)` via API key tag -> Open WebUI/OpenAI user -> client IP."""
+        # 1. API Key (`Authorization: Bearer ...` or `x-api-key`)
+        raw_auth = (headers.get("Authorization") or "").strip()
+        token = ""
+        if raw_auth.lower().startswith("bearer "):
+            token = raw_auth[7:].strip()
+        elif raw_auth:
+            token = raw_auth
+        if not token:
+            token = (headers.get("X-API-Key") or headers.get("x-api-key") or "").strip()
+
+        if token:
+            if token in self.user_keys:
+                return _sanitize_user(self.user_keys[token]), "api_key_map"
+            tl = token.lower()
+            if tl.startswith("sk-tsuki-"):
+                return _sanitize_user(token[9:]), "api_key_tag"
+            if tl.startswith("tsuki-"):
+                return _sanitize_user(token[6:]), "api_key_tag"
+            if tl not in PLACEHOLDER_KEYS:
+                digest = hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()[:8]
+                return f"key-{digest}", "api_key_hash"
+
+        # 2. Open WebUI / standard OpenAI user headers & body
+        for hdr in ("X-OpenWebUI-User-Name", "X-OpenWebUI-User-Id", "X-Tsuki-User"):
+            val = (headers.get(hdr) or "").strip()
+            if val:
+                return _sanitize_user(val), f"header:{hdr.lower()}"
+        if isinstance(req_json, dict):
+            u = req_json.get("user")
+            if isinstance(u, str) and u.strip():
+                return _sanitize_user(u), "body:user"
+
+        # 3. Client IP fallback
+        return _sanitize_user(f"ip-{client_ip}"), "client_ip"
+
+    def should_log_user(self, user_id: str) -> bool:
+        if user_id in self.ignore_users:
+            return False
+        if self.log_users is not None:
+            return user_id in self.log_users
+        return True
+
     def _redact_obj(self, obj: Any) -> Any:
         if not self.redact_patterns:
             return obj
@@ -161,28 +227,36 @@ class ProxyState:
             return {k: self._redact_obj(v) for k, v in obj.items()}
         return obj
 
-    def check_and_record_prompt(self, fp: str, turn_id: str) -> str | None:
+    def check_and_record_prompt(self, user_id: str, fp: str, turn_id: str) -> str | None:
         now = time.time()
+        key = (user_id, fp)
         with self.lock:
-            # Prune stale entries
             cutoff = now - self.retry_window_secs
             stale = [k for k, (t, _) in self.recent_prompts.items() if t < cutoff]
             for k in stale:
                 del self.recent_prompts[k]
-            prev = self.recent_prompts.get(fp)
-            self.recent_prompts[fp] = (now, turn_id)
+            prev = self.recent_prompts.get(key)
+            self.recent_prompts[key] = (now, turn_id)
             return prev[1] if prev is not None else None
 
-    def append_record(self, record: dict[str, Any]) -> Path:
+    def note_skipped(self) -> None:
+        with self.lock:
+            self.stats["skipped_by_policy"] += 1
+
+    def append_record(self, user_id: str, record: dict[str, Any]) -> Path:
         clean = self._redact_obj(record)
         line = json.dumps(clean, ensure_ascii=False) + "\n"
         sig = record.get("signals") or {}
         with self.lock:
-            out_path = self.log_dir / f"{_today_local()}.jsonl"
+            user_dir = self.log_dir / user_id
+            user_dir.mkdir(parents=True, exist_ok=True)
+            out_path = user_dir / f"{_today_local()}.jsonl"
             with out_path.open("a", encoding="utf-8") as f:
                 f.write(line)
             st = self.stats
             st["total_logged"] += 1
+            by_user = st["by_user"]
+            by_user[user_id] = int(by_user.get(user_id, 0)) + 1
             if record.get("stream"):
                 st["streaming"] += 1
             else:
@@ -256,7 +330,6 @@ class _SSEAccumulator:
             return
         if c0.get("finish_reason") is not None:
             self.finish_reason = str(c0["finish_reason"])
-        # Chat completions delta
         delta = c0.get("delta")
         if isinstance(delta, dict):
             if isinstance(delta.get("content"), str):
@@ -286,7 +359,6 @@ class _SSEAccumulator:
                             slot["function"]["name"] += str(fn["name"])
                         if fn.get("arguments"):
                             slot["function"]["arguments"] += str(fn["arguments"])
-        # Legacy /v1/completions text
         elif isinstance(c0.get("text"), str):
             self.content_parts.append(c0["text"])
 
@@ -341,7 +413,6 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
-            # Keep stdout quiet except structured Tsuki capture summaries.
             return
 
         def _read_request_body(self) -> bytes:
@@ -352,7 +423,6 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 except ValueError:
                     n = 0
                 return self.rfile.read(n) if n > 0 else b""
-            # Handle chunked request body if a client ever sends one
             te = (self.headers.get("Transfer-Encoding") or "").lower()
             if "chunked" in te:
                 out = bytearray()
@@ -388,7 +458,8 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     **state.stats,
                     "upstream": state.upstream_url,
                     "log_dir": str(state.log_dir),
-                    "today_log": str(state.log_dir / f"{_today_local()}.jsonl"),
+                    "log_users_allowlist": sorted(state.log_users) if state.log_users is not None else None,
+                    "ignore_users": sorted(state.ignore_users),
                 }
             data = json.dumps(payload, indent=2).encode("utf-8")
             self.send_response(200)
@@ -407,15 +478,21 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
 
             body = self._read_request_body()
-            should_log = self.command == "POST" and clean_path in LOGGED_PATHS
+            is_chat_path = self.command == "POST" and clean_path in LOGGED_PATHS
             req_json: dict[str, Any] | None = None
-            if should_log and body:
+            if is_chat_path and body:
                 try:
                     parsed_req = json.loads(body.decode("utf-8", errors="replace"))
                     if isinstance(parsed_req, dict):
                         req_json = parsed_req
                 except Exception:
                     req_json = None
+
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            user_id, user_source = state.resolve_user(self.headers, req_json, client_ip)
+            should_log = is_chat_path and state.should_log_user(user_id)
+            if is_chat_path and not should_log:
+                state.note_skipped()
 
             upstream_path = f"{state.upstream_base_path}{self.path}"
             if not upstream_path.startswith("/"):
@@ -426,7 +503,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             retry_of: str | None = None
             if should_log and req_json is not None:
                 fp = _prompt_fingerprint(req_json)
-                retry_of = state.check_and_record_prompt(fp, turn_id)
+                retry_of = state.check_and_record_prompt(user_id, fp, turn_id)
 
             conn: http.client.HTTPConnection | None = None
             try:
@@ -486,6 +563,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                         acc.finish()
                         resp_dict = acc.to_response_dict()
                         self._write_log(
+                            user_id=user_id,
+                            user_source=user_source,
+                            client_ip=client_ip,
                             turn_id=turn_id,
                             clean_path=clean_path,
                             req_json=req_json or {},
@@ -518,6 +598,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     if should_log:
                         resp_dict = _extract_non_stream_response(raw_resp)
                         self._write_log(
+                            user_id=user_id,
+                            user_source=user_source,
+                            client_ip=client_ip,
                             turn_id=turn_id,
                             clean_path=clean_path,
                             req_json=req_json or {},
@@ -539,6 +622,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
         def _write_log(
             self,
             *,
+            user_id: str,
+            user_source: str,
+            client_ip: str,
             turn_id: str,
             clean_path: str,
             req_json: dict[str, Any],
@@ -578,6 +664,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             record = {
                 "ts": _now_utc_iso(),
                 "id": turn_id,
+                "user": user_id,
+                "user_source": user_source,
+                "client_ip": client_ip,
                 "path": clean_path,
                 "upstream": state.upstream_url,
                 "stream": stream,
@@ -586,7 +675,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 "response": resp_dict,
                 "signals": signals,
             }
-            out_path = state.append_record(record)
+            out_path = state.append_record(user_id, record)
             flags = []
             if client_aborted:
                 flags.append("ABORT")
@@ -602,9 +691,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 flags.append("TOOL_ERR_RECOVERY")
             flag_str = f" [{' '.join(flags)}]" if flags else ""
             print(
-                f"[tsuki-proxy] {turn_id[:8]} {clean_path} status={http_status} "
+                f"[tsuki-proxy] user={user_id} {turn_id[:8]} {clean_path} status={http_status} "
                 f"stream={stream} tok={comp_toks} ttft={ttft_ms:.0f}ms total={total_ms:.0f}ms"
-                f"{flag_str} -> {out_path.name}",
+                f"{flag_str} -> {user_id}/{out_path.name}",
                 flush=True,
             )
 
@@ -632,26 +721,39 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def serve_proxy(
-    listen: str = "127.0.0.1:8001",
-    upstream: str = "http://127.0.0.1:8000",
+    listen: str = "0.0.0.0:8000",
+    upstream: str = "http://127.0.0.1:8001",
     log_dir: str | Path = "data/waking_logs",
     redact: list[str] | None = None,
+    user_keys: dict[str, str] | None = None,
+    log_users: list[str] | None = None,
+    ignore_users: list[str] | None = None,
 ) -> None:
     if ":" in listen:
         host, port_s = listen.rsplit(":", 1)
         port = int(port_s)
     else:
-        host, port = listen, 8001
+        host, port = listen, 8000
 
     patterns = [re.compile(p) for p in (redact or []) if p]
+    allow_set = {_sanitize_user(u) for u in log_users if u.strip()} if log_users else None
+    ignore_set = {_sanitize_user(u) for u in (ignore_users or []) if u.strip()}
     state = ProxyState(
         upstream_url=upstream,
         log_dir=Path(log_dir).resolve(),
         redact_patterns=patterns,
+        user_keys=dict(user_keys or {}),
+        log_users=allow_set,
+        ignore_users=ignore_set,
     )
     server = ReusableThreadingHTTPServer((host, port), _make_handler(state))
     print(f"[tsuki-proxy] Listening on http://{host}:{port} -> upstream {upstream}", flush=True)
-    print(f"[tsuki-proxy] Waking logs -> {state.log_dir}", flush=True)
+    print(f"[tsuki-proxy] Waking logs -> {state.log_dir}/<user>/YYYY-MM-DD.jsonl", flush=True)
+    print(f"[tsuki-proxy] User tag    -> Authorization: Bearer tsuki-<name> (or Open WebUI header / client IP)", flush=True)
+    if allow_set is not None:
+        print(f"[tsuki-proxy] Logging ONLY users: {sorted(allow_set)}", flush=True)
+    if ignore_set:
+        print(f"[tsuki-proxy] Ignoring users: {sorted(ignore_set)}", flush=True)
     print(f"[tsuki-proxy] Live stats  -> http://{host}:{port}/tsuki/stats", flush=True)
     try:
         server.serve_forever()
