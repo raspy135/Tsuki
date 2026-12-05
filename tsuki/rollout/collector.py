@@ -219,16 +219,52 @@ class ServerLifecycle:
             time.sleep(1.5)
         return False
 
-    def start(self, extra_env: dict[str, str] | None = None) -> None:
+    def start(self, extra_env: dict[str, str | None] | None = None) -> None:
         if not self.cfg.start_cmd:
             return
         env = os.environ.copy()
         if extra_env:
-            env.update(extra_env)
-        print(f"[tsuki-server] starting: {self.cfg.start_cmd}", flush=True)
-        self._proc = subprocess.Popen(self.cfg.start_cmd, shell=True, env=env)
+            for k, v in extra_env.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+
+        cwd = str(Path(self.cfg.start_cwd).resolve()) if self.cfg.start_cwd else None
+        log_fp = None
+        if self.cfg.server_log:
+            log_path = Path(self.cfg.server_log)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fp = log_path.open("a", encoding="utf-8")
+            log_fp.write(f"\n--- [tsuki-server] start {time.strftime('%Y-%m-%d %H:%M:%S')} cmd={self.cfg.start_cmd} ---\n")
+            log_fp.flush()
+
+        popen_kwargs: dict[str, Any] = {
+            "shell": True,
+            "env": env,
+            "cwd": cwd,
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_fp if log_fp is not None else subprocess.DEVNULL,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        print(f"[tsuki-server] starting: {self.cfg.start_cmd} (cwd={cwd or '.'})", flush=True)
+        try:
+            self._proc = subprocess.Popen(self.cfg.start_cmd, **popen_kwargs)
+        finally:
+            if log_fp is not None:
+                log_fp.close()
+
         if not self.wait_healthy():
-            raise RuntimeError(f"Inference server failed health check within {self.cfg.startup_timeout_secs}s")
+            raise RuntimeError(
+                f"Inference server failed health check within {self.cfg.startup_timeout_secs}s"
+            )
 
     def stop(self) -> None:
         if self.cfg.stop_cmd:
@@ -241,4 +277,9 @@ class ServerLifecycle:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
         self._proc = None
-        time.sleep(2.0)
+
+        # Wait for the HTTP port to actually go down, then give the GPU driver time to free VRAM.
+        deadline = time.time() + 15.0
+        while time.time() < deadline and self.is_healthy():
+            time.sleep(0.5)
+        time.sleep(2.5)

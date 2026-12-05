@@ -10,6 +10,43 @@ from typing import Any
 from ..config import DreamsConfig
 
 
+def _msg_chars(m: dict[str, Any]) -> int:
+    c = m.get("content")
+    return len(c) if isinstance(c, str) else len(json.dumps(c, ensure_ascii=False))
+
+
+def _trim_messages(messages: list[dict[str, Any]], max_chars: int = 8000) -> list[dict[str, Any]]:
+    """Keeps system prompt (truncated if huge) + most recent turns within `max_chars` for 4K GRPO."""
+    if sum(_msg_chars(m) for m in messages) <= max_chars:
+        return messages
+    out: list[dict[str, Any]] = []
+    budget = max_chars
+    rest = list(messages)
+    if rest and rest[0].get("role") == "system":
+        sys_m = dict(rest.pop(0))
+        c = sys_m.get("content")
+        if isinstance(c, str) and len(c) > 2000:
+            sys_m["content"] = c[:2000] + "\n...[truncated]"
+        out.append(sys_m)
+        budget -= _msg_chars(sys_m)
+    tail: list[dict[str, Any]] = []
+    for m in reversed(rest):
+        mc = _msg_chars(m)
+        if tail and budget - mc < 0:
+            break
+        if mc > max(budget, 1500):
+            m = dict(m)
+            c = m.get("content")
+            if isinstance(c, str):
+                m["content"] = "...[truncated]\n" + c[-max(budget, 1500):]
+        tail.append(m)
+        budget -= _msg_chars(m)
+        if budget <= 0:
+            break
+    tail.reverse()
+    return out + tail
+
+
 def _msg_hash(messages: list[dict[str, Any]]) -> str:
     raw = json.dumps(messages, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
@@ -73,7 +110,8 @@ def distill_waking_logs(cfg: DreamsConfig) -> list[dict[str, Any]]:
             if not triggered:
                 continue
 
-            h = _msg_hash(msgs)
+            trimmed = _trim_messages(msgs, max_chars=8000)
+            h = _msg_hash(trimmed)
             if h in seen:
                 continue
             seen.add(h)
@@ -87,9 +125,9 @@ def distill_waking_logs(cfg: DreamsConfig) -> list[dict[str, Any]]:
                 "user": rec.get("user") or fp.parent.name,
                 "verifier": verifier,
                 "require_tool_call": False,
-                "messages": msgs,
+                "messages": trimmed,
                 "tools": tools,
-                "max_tokens": int(req.get("max_tokens") or 1024),
+                "max_tokens": min(int(req.get("max_tokens") or 1024), 1536),
             })
 
     return dreams

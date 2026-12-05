@@ -30,8 +30,38 @@ def extract_code(text: str, lang: str = "python") -> str:
     return text.strip()
 
 
-def _minimal_env() -> dict[str, str]:
-    keep = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "COMSPEC", "HOME", "USERPROFILE")
+def _minimal_env(*, for_rust: bool = False) -> dict[str, str]:
+    keep = {
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "PATHEXT",
+        "COMSPEC",
+        "HOME",
+        "USERPROFILE",
+    }
+    if for_rust:
+        keep.update({
+            "ALLUSERSPROFILE",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "PROGRAMW6432",
+            "COMMONPROGRAMFILES",
+            "COMMONPROGRAMFILES(X86)",
+            "COMMONPROGRAMW6432",
+            "SYSTEMDRIVE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+            "NUMBER_OF_PROCESSORS",
+            "INCLUDE",
+            "LIB",
+            "VCINSTALLDIR",
+        })
     return {k: v for k, v in os.environ.items() if k.upper() in keep}
 
 
@@ -127,7 +157,7 @@ class CodeSandboxVerifier:
                 comp = subprocess.run(
                     ["rustc", "--test", str(src), "-o", str(exe)],
                     cwd=td,
-                    env=_minimal_env(),
+                    env=_minimal_env(for_rust=True),
                     capture_output=True,
                     text=True,
                     timeout=self.timeout_secs * 2,
@@ -136,7 +166,9 @@ class CodeSandboxVerifier:
                 return RewardResult(score=0.0, passed=False, breakdown={"compile": 0.0}, reason=f"rustc:{exc}")
 
             if comp.returncode != 0:
-                return RewardResult(score=0.0, passed=False, breakdown={"compile": 0.0, "tests": 0.0}, reason="compile_failed")
+                err_lines = [ln.strip() for ln in (comp.stderr or comp.stdout).splitlines() if ln.strip()]
+                head = err_lines[0][:120] if err_lines else f"rc={comp.returncode}"
+                return RewardResult(score=0.0, passed=False, breakdown={"compile": 0.0, "tests": 0.0}, reason=f"compile_failed:{head}")
 
             try:
                 run = subprocess.run(

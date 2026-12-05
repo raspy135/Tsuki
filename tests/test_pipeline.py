@@ -35,6 +35,20 @@ class TestVerifiers(unittest.TestCase):
         self.assertAlmostEqual(r_bad.score, 0.2)
         self.assertEqual(r_syn.score, 0.0)
 
+    def test_rust_sandbox_pass(self) -> None:
+        import shutil
+        if shutil.which("rustc") is None:
+            self.skipTest("rustc not installed")
+        task = {
+            "verifier": "code_sandbox",
+            "language": "rust",
+            "tests": "#[test]\nfn t_add() { assert_eq!(add(2, 3), 5); }\n",
+        }
+        good = {"content": "```rust\npub fn add(a: i32, b: i32) -> i32 { a + b }\n```", "finish_reason": "stop"}
+        r = score_completion(task, good)
+        self.assertTrue(r.passed, msg=r.reason)
+        self.assertEqual(r.score, 1.0)
+
     def test_tool_schema_openai_and_xml(self) -> None:
         task = {
             "verifier": "tool_schema",
@@ -101,6 +115,29 @@ class TestDreamsAndStore(unittest.TestCase):
             self.assertEqual(len(dreams), 1)
             self.assertEqual(dreams[0]["verifier"], "tool_schema")
 
+    def test_dream_distiller_trims_huge_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            udir = Path(td) / "key-12345678"
+            udir.mkdir()
+            huge = {
+                "user": "key-12345678",
+                "request": {
+                    "messages": [
+                        {"role": "system", "content": "S" * 5000},
+                        {"role": "user", "content": "old turn " + ("A" * 20000)},
+                        {"role": "assistant", "content": "old reply " + ("B" * 20000)},
+                        {"role": "user", "content": "latest bug report"},
+                    ],
+                },
+                "signals": {"tool_error_in_prompt": True},
+            }
+            (udir / "2026-12-05.jsonl").write_text(json.dumps(huge) + "\n", encoding="utf-8")
+            dreams = distill_waking_logs(DreamsConfig(enabled=True, waking_log_dir=td, users=[]))
+            self.assertEqual(len(dreams), 1)
+            total_chars = sum(len(str(m.get("content", ""))) for m in dreams[0]["messages"])
+            self.assertLessEqual(total_chars, 8500)
+            self.assertEqual(dreams[0]["messages"][-1]["content"], "latest bug report")
+
     def test_overlay_store_promote_rollback_and_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store = OverlayStore(td)
@@ -131,6 +168,10 @@ class TestDreamsAndStore(unittest.TestCase):
         cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "inkling2_smalltide.toml")
         self.assertEqual(cfg.trainer.backend, "inkling2")
         self.assertEqual(cfg.rollout.group_size, 8)
+        self.assertTrue(cfg.rollout.start_cmd)
+        self.assertTrue(cfg.rollout.stop_cmd)
+        self.assertTrue(cfg.rollout.start_cwd)
+        self.assertIn("tasks/night1_hard_coding_tool.jsonl", cfg.tasks_files)
 
 
 class TestGrpoMath(unittest.TestCase):

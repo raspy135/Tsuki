@@ -3,6 +3,7 @@ data/
 overlays/
 reports/
 *.jsonl
+!tasks/*.jsonl
 *.safetensors
 *.pt
 *.gguf

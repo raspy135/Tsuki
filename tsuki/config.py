@@ -21,7 +21,9 @@ class RolloutConfig:
     timeout_secs: float = 180.0
     health_path: str = "/health"
     start_cmd: str = ""
+    start_cwd: str = ""
     stop_cmd: str = ""
+    server_log: str = "data/smalltide_sleep.log"
     startup_timeout_secs: float = 120.0
     enable_thinking: bool | None = None
 

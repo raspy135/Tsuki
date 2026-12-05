@@ -1,9 +1,9 @@
 # Flagship Tsuki config: SmallTide + Inkling-2-Mini (RTX PRO 6000 96 GB)
-# Uses SmallTide on :8001 for fast batched rollouts and trains a compact ~25 MB BF16 dense+controller overlay.
+# Uses SmallTide on :8001 for fast batched rollouts and trains a compact ~20 MB BF16 dense+controller overlay.
 
 [tsuki]
-tasks_files = ["tasks/seed_coding_tool.jsonl"]
-max_tasks_per_night = 48
+tasks_files = ["tasks/night1_hard_coding_tool.jsonl", "tasks/seed_coding_tool.jsonl"]
+max_tasks_per_night = 24
 
 [rollout]
 base_url = "http://127.0.0.1:8001"
@@ -14,16 +14,21 @@ concurrency = 2
 temperature = 0.8
 top_p = 0.95
 max_tokens = 1536
+timeout_secs = 180.0
 health_path = "/health"
-# Optional: fill in start_cmd / stop_cmd for unattended midnight GPU handoff
-start_cmd = ""
-stop_cmd = ""
+# Detached midnight GPU handoff: stops SmallTide before PyTorch GRPO, restarts with candidate/active overlay.
+start_cwd = "C:/Users/raspb/git/smalltide"
+start_cmd = "C:/Users/raspb/git/smalltide/target/release/smalltide-cli.exe serve .env.rtx6000"
+stop_cmd = "powershell -NoProfile -Command \"Get-Process -Name smalltide-cli -ErrorAction SilentlyContinue | Stop-Process -Force\""
+server_log = "data/smalltide_sleep.log"
+startup_timeout_secs = 150.0
 
 [dreams]
 enabled = true
 waking_log_dir = "data/waking_logs"
-users = ["ryan"]
-max_dream_tasks = 16
+# Empty list includes all local waking-log buckets (e.g. ryan, key-9f86d081).
+users = []
+max_dream_tasks = 8
 include_retries = true
 include_aborts = true
 include_loops = true
@@ -38,7 +43,7 @@ fp8_kv_prob = 0.5
 layers = "6-23"
 rank = 16
 alpha = 32.0
-lr = 2.0e-5
+lr = 1.5e-5
 grpo_epochs = 2
 max_steps = 40
 grad_accum = 4
@@ -47,7 +52,7 @@ clip_high = 0.28
 kl_beta = 0.06
 max_seq_len = 4096
 min_reward_std = 0.02
-max_delta_ratio = 0.03
+max_delta_ratio = 0.025
 warm_start = true
 
 [overlay]
