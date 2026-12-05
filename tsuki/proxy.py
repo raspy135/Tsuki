@@ -12,6 +12,7 @@ import datetime as _dt
 import hashlib
 import http.client
 import json
+import os
 import re
 import threading
 import time
@@ -716,7 +717,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR allows two live processes to bind the same port simultaneously;
+    # keep it enabled only on POSIX (for TIME_WAIT reuse).
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
 
 
