@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import asdict
 from pathlib import Path
 
+from .config import load_config
+from .dreams import distill_waking_logs
+from .gate import evaluate_server
+from .overlay import OverlayStore
 from .proxy import serve_proxy
+from .rollout import collect_rollouts, load_tasks
+from .sleep import run_sleep_cycle
+from .trainers import train_hf_peft_grpo, train_inkling2_grpo
 
 
 def cmd_logs(log_dir: Path, user: str | None = None) -> None:
     if not log_dir.exists():
         print(f"No waking logs yet in {log_dir}")
         return
-    if user:
-        files = sorted((log_dir / user).glob("*.jsonl"))
-    else:
-        files = sorted(log_dir.rglob("*.jsonl"))
+    files = sorted((log_dir / user).glob("*.jsonl")) if user else sorted(log_dir.rglob("*.jsonl"))
     if not files:
         print(f"No waking logs yet in {log_dir}")
         return
@@ -89,21 +94,96 @@ def main(argv: list[str] | None = None) -> None:
     p_logs.add_argument("--log-dir", default="data/waking_logs", help="Directory containing JSONL waking logs")
     p_logs.add_argument("--user", default=None, help="Filter summary to a single user")
 
+    p_dream = sub.add_parser("dream", help="Distill daytime waking logs into dream RLVR tasks")
+    p_dream.add_argument("--config", required=True, help="Path to Tsuki TOML config")
+    p_dream.add_argument("--out", default="", help="Optional output JSONL path")
+
+    p_collect = sub.add_parser("collect", help="Collect & verify GRPO rollouts from a running OpenAI server")
+    p_collect.add_argument("--config", required=True, help="Path to Tsuki TOML config")
+    p_collect.add_argument("--out", required=True, help="Output rollouts JSONL path")
+    p_collect.add_argument("--limit", type=int, default=0, help="Optional task limit")
+
+    p_train = sub.add_parser("train", help="Train a Dr. GRPO overlay from a collected rollouts JSONL")
+    p_train.add_argument("--config", required=True, help="Path to Tsuki TOML config")
+    p_train.add_argument("--rollouts", required=True, help="Input rollouts JSONL path")
+    p_train.add_argument("--out", required=True, help="Output overlay path (.safetensors or PEFT dir)")
+
+    p_eval = sub.add_parser("eval", help="Run the held-out Eval Gate against the live server")
+    p_eval.add_argument("--config", required=True, help="Path to Tsuki TOML config")
+
+    p_sleep = sub.add_parser("sleep", help="Run a complete automated overnight RL cycle")
+    p_sleep.add_argument("--config", required=True, help="Path to Tsuki TOML config")
+    p_sleep.add_argument("--dry-run", action="store_true", help="Inspect task/dream count without running GPU work")
+
+    p_ov = sub.add_parser("overlays", help="List versioned overlays and show the active one")
+    p_ov.add_argument("--dir", default="overlays", help="Overlays directory")
+
+    p_rb = sub.add_parser("rollback", help="Roll back `overlays/active.json` to the previous promoted overlay")
+    p_rb.add_argument("--dir", default="overlays", help="Overlays directory")
+
     args = ap.parse_args(argv)
     if args.cmd == "proxy":
-        log_users = _parse_csv(args.log_users) or None
-        ignore_users = _parse_csv(args.ignore_users)
         serve_proxy(
             listen=args.listen,
             upstream=args.upstream,
             log_dir=args.log_dir,
             redact=args.redact,
             user_keys=_parse_user_keys(args.user_key),
-            log_users=log_users,
-            ignore_users=ignore_users,
+            log_users=_parse_csv(args.log_users) or None,
+            ignore_users=_parse_csv(args.ignore_users),
         )
     elif args.cmd == "logs":
         cmd_logs(Path(args.log_dir), user=args.user)
+    elif args.cmd == "dream":
+        cfg = load_config(args.config)
+        dreams = distill_waking_logs(cfg.dreams)
+        print(f"Distilled {len(dreams)} dream tasks from {cfg.dreams.waking_log_dir}")
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            with out_p.open("w", encoding="utf-8") as f:
+                for d in dreams:
+                    f.write(json.dumps(d, ensure_ascii=False) + "\n")
+            print(f"Wrote -> {out_p}")
+    elif args.cmd == "collect":
+        cfg = load_config(args.config)
+        tasks = load_tasks(cfg.tasks_files, limit=args.limit or cfg.max_tasks_per_night)
+        dreams = distill_waking_logs(cfg.dreams)
+        combined = (dreams + tasks)[: (args.limit or cfg.max_tasks_per_night)]
+        groups = collect_rollouts(cfg.rollout, combined, out_jsonl=args.out)
+        print(f"Collected {len(groups)} rollout groups -> {args.out}")
+    elif args.cmd == "train":
+        cfg = load_config(args.config)
+        with Path(args.rollouts).open("r", encoding="utf-8") as f:
+            groups = [json.loads(line) for line in f if line.strip()]
+        store = OverlayStore(cfg.overlay.dir)
+        prev = store.active_overlay_file()
+        if cfg.trainer.backend == "inkling2":
+            summary = train_inkling2_grpo(cfg.trainer, groups, Path(args.out), prev_overlay=prev)
+        elif cfg.trainer.backend == "hf_peft":
+            summary = train_hf_peft_grpo(
+                cfg.trainer, groups, Path(args.out), prev_adapter_dir=prev, export_gguf_script=cfg.overlay.export_gguf_script
+            )
+        else:
+            raise ValueError(f"Unknown backend: {cfg.trainer.backend}")
+        print(json.dumps(asdict(summary), indent=2))
+    elif args.cmd == "eval":
+        cfg = load_config(args.config)
+        metrics = evaluate_server(cfg.rollout, cfg.gate.eval_tasks)
+        print(json.dumps(asdict(metrics), indent=2))
+    elif args.cmd == "sleep":
+        cfg = load_config(args.config)
+        res = run_sleep_cycle(cfg, dry_run=args.dry_run)
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "overlays":
+        store = OverlayStore(args.dir)
+        for row in store.list_overlays():
+            mark = "*" if row["active"] else " "
+            print(f"{mark} {row['id']}  ({row['path']})")
+    elif args.cmd == "rollback":
+        store = OverlayStore(args.dir)
+        prev = store.rollback()
+        print(f"Rolled back active overlay -> {prev or '(base model / none)'}")
 
 
 if __name__ == "__main__":

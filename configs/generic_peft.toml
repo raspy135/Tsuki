@@ -1,0 +1,53 @@
+# Engine-agnostic Tsuki config: vLLM / SGLang / llama-server / Ollama + standard HF PEFT LoRA
+
+[tsuki]
+tasks_files = ["tasks/seed_coding_tool.jsonl"]
+max_tasks_per_night = 48
+
+[rollout]
+base_url = "http://127.0.0.1:8000"
+model = "Qwen/Qwen2.5-Coder-7B-Instruct"
+api_key = "tsuki-trainer"
+group_size = 8
+concurrency = 8
+temperature = 0.8
+top_p = 0.95
+max_tokens = 1024
+health_path = "/health"
+
+[dreams]
+enabled = true
+waking_log_dir = "data/waking_logs"
+users = []
+max_dream_tasks = 16
+
+[trainer]
+backend = "hf_peft"
+model_dir = "Qwen/Qwen2.5-Coder-7B-Instruct"
+load_in_4bit = false
+peft_target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+rank = 16
+alpha = 32.0
+lr = 1.5e-5
+grpo_epochs = 2
+max_steps = 40
+grad_accum = 4
+clip_low = 0.2
+clip_high = 0.28
+kl_beta = 0.06
+max_seq_len = 4096
+min_reward_std = 0.02
+warm_start = true
+
+[overlay]
+dir = "overlays"
+# Optional: set to llama.cpp/convert_lora_to_gguf.py to auto-export adapter.gguf for llama-server
+export_gguf_script = ""
+
+[gate]
+eval_tasks = "tasks/eval_gate.jsonl"
+min_pass_delta = 0.0
+min_reward_delta = 0.005
+max_loop_rate = 0.02
+max_mean_kl = 0.08
+reports_dir = "reports"

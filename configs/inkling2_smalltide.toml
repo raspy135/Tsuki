@@ -1,0 +1,62 @@
+# Flagship Tsuki config: SmallTide + Inkling-2-Mini (RTX PRO 6000 96 GB)
+# Uses SmallTide on :8001 for fast batched rollouts and trains a compact ~25 MB BF16 dense+controller overlay.
+
+[tsuki]
+tasks_files = ["tasks/seed_coding_tool.jsonl"]
+max_tasks_per_night = 48
+
+[rollout]
+base_url = "http://127.0.0.1:8001"
+model = "inkling-2-mini"
+api_key = "tsuki-trainer"
+group_size = 8
+concurrency = 2
+temperature = 0.8
+top_p = 0.95
+max_tokens = 1536
+health_path = "/health"
+# Optional: fill in start_cmd / stop_cmd for unattended midnight GPU handoff
+start_cmd = ""
+stop_cmd = ""
+
+[dreams]
+enabled = true
+waking_log_dir = "data/waking_logs"
+users = ["ryan"]
+max_dream_tasks = 16
+include_retries = true
+include_aborts = true
+include_loops = true
+include_tool_errors = true
+
+[trainer]
+backend = "inkling2"
+model_dir = "C:/Users/raspb/git/smalltide/models/Inkling-2-Mini-Unbound-noloop-v2-cand"
+inkling2_study_dir = "C:/Users/raspb/git/smalltide/experiments/loop_study"
+fp8_experts = true
+fp8_kv_prob = 0.5
+layers = "6-23"
+rank = 16
+alpha = 32.0
+lr = 2.0e-5
+grpo_epochs = 2
+max_steps = 40
+grad_accum = 4
+clip_low = 0.2
+clip_high = 0.28
+kl_beta = 0.06
+max_seq_len = 4096
+min_reward_std = 0.02
+max_delta_ratio = 0.03
+warm_start = true
+
+[overlay]
+dir = "overlays"
+
+[gate]
+eval_tasks = "tasks/eval_gate.jsonl"
+min_pass_delta = 0.0
+min_reward_delta = 0.005
+max_loop_rate = 0.02
+max_mean_kl = 0.08
+reports_dir = "reports"
