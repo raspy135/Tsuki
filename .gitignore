@@ -24,3 +24,6 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+
+# Rust build artifacts
+/target/
