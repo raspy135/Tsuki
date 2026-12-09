@@ -26,6 +26,7 @@ use smalltide_io::tokenizer::BpeTokenizer;
 use smalltide_model_inkling2::dream_tap::{
     alloc_and_upload_f32, download_f32_from_device, upload_f32_to_device, CodaBoundarySnapshot,
     DreamTapConfig, GpuLoraMatrix, GpuLoraSideBranch, GpuStreamContext, GpuStreamOp, GpuTargetSlot,
+    RouteTrace,
 };
 use smalltide_model_inkling2::engine::Inkling2Engine;
 use smalltide_model_inkling2::weights::Inkling2DenseGpu;
@@ -54,6 +55,19 @@ pub struct DreamArgs {
     pub coda_only: bool,
     pub ab_bf16_vs_f32: bool,
     pub critic_diag: bool,
+    pub kl_floor_diag: bool,
+    /// `auto` (frozen in full-layer mode, live in `--coda-only`), `frozen`, or `live`.
+    pub routes: String,
+    pub route_ab: bool,
+    /// Full-layer mode: Coda (L18..L23) may take at most this fraction of the KL budget; the rest
+    /// is reserved for the layers upstream of Coda. 1.0 = no cap (pure gain-per-KL allocation).
+    pub coda_kl_cap: f32,
+    /// Fraction (0..1) of the measured re-roll floor that is NOT charged against `max_can_kl`
+    /// when layers upstream of Coda are updated. 0 = strict (floor counts in full).
+    pub kl_floor_credit: f32,
+    /// > 0: also export `<out>.placebo.safetensors`, the same update at this fraction of its
+    /// step (a pure re-roll control for serve-time evals).
+    pub placebo_scale: f32,
     pub critic_kappa: f32,
     pub nvfp4_slots: Option<usize>,
     pub mxfp8_slots: Option<usize>,
@@ -393,6 +407,16 @@ fn fit_and_eval_loo_ridge_critic(
     preds_all
 }
 
+/// Copy of a recorded route trace that only pins the layers upstream of Coda. Coda layers are left
+/// `UNSET`, i.e. routed live: their routing response to an update is real, low-noise signal, while
+/// upstream of Coda any perturbation re-rolls the Top-8 sets (see `--route-ab`).
+fn deep_only_trace(tr: &RouteTrace, coda_logical_base: usize) -> RouteTrace {
+    let mut out = tr.clone();
+    let start = (coda_logical_base.min(out.n_logical)) * out.seq_len * 8;
+    out.ids[start..].fill(RouteTrace::UNSET);
+    out
+}
+
 pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let t_total = Instant::now();
     let mode_label = if args.coda_only {
@@ -400,7 +424,19 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "Pure-GPU Full 48-Logical-Layer (L00..L23, 3-Pass Joint U0 + F32 Additive LoRA)"
     };
-    println!("=== tsuki v0.8 (Pure Rust + CUDA Streaming + Dr. GRPO + SVD-64 + Exact KL-TRPO QP) — {mode_label} ===");
+    // Frozen-route linearization: probes and the KL guard replay the reference pass's Top-8 expert
+    // sets, so the forward pass is smooth in the update and the measured KL is the systematic drift
+    // rather than the scale-independent routing-avalanche jitter (see `--route-ab`).
+    let frozen_routes = match args.routes.as_str() {
+        "frozen" => true,
+        "live" => false,
+        "auto" => !args.coda_only,
+        other => return Err(format!("--routes must be auto|frozen|live, got '{other}'").into()),
+    };
+    println!(
+        "=== tsuki v1.0 (Pure Rust + CUDA Streaming + Dr. GRPO + SVD-64 + KL-TRPO QP + {} routes) — {mode_label} ===",
+        if frozen_routes { "frozen" } else { "live" }
+    );
 
     // 1. Load tokenizer & model config
     let tok = BpeTokenizer::from_file(&args.model_dir.join("tokenizer.json"))?;
@@ -914,7 +950,11 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut can_ref_top: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(canary_seqs.len());
     let mut can_ref_hiddens: Vec<Vec<f32>> = Vec::with_capacity(canary_seqs.len());
     let mut can_boundaries: Vec<Option<CodaBoundarySnapshot>> = Vec::with_capacity(canary_seqs.len());
+    // `can_routes`: every logical layer pinned. `can_routes_deep`: only layers upstream of Coda.
+    let mut can_routes: Vec<Option<Arc<RouteTrace>>> = Vec::with_capacity(canary_seqs.len());
+    let mut can_routes_deep: Vec<Option<Arc<RouteTrace>>> = Vec::with_capacity(canary_seqs.len());
 
+    engine.set_dream_route_record(true);
     for (ci, (ids, p_len)) in canary_seqs.iter().enumerate() {
         let seq_rows = ids.len() - *p_len;
         let g_host: Vec<f32> = (0..seq_rows * max_g_cols)
@@ -943,6 +983,107 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         can_ref_top.push((g_out.top_ids, g_out.top_probs));
         can_ref_hiddens.push(subsample_hidden(&cap.final_normed, cap.rows, h, 64));
         can_boundaries.push(cap.coda_boundary);
+        let tr = engine.take_dream_route_trace();
+        can_routes_deep.push(tr.as_ref().map(|t| Arc::new(deep_only_trace(t, coda_logical_base))));
+        can_routes.push(tr.map(Arc::new));
+    }
+    engine.set_dream_route_record(false);
+
+    // =========================================================================
+    // OPTIONAL CONTROL EXPERIMENT (`--kl-floor-diag`): Canary KL at EXACTLY ZERO update.
+    // Separates "any deep perturbation avalanches through Top-8 routing" from "the forward pass
+    // itself is not reproducible" (non-resident experts are skipped + renormalized under
+    // `RescuePolicy::Disabled`, and residency drifts as the scheduler adapts between passes).
+    // =========================================================================
+    if args.kl_floor_diag {
+        use smalltide_core::RescuePolicy;
+        let n_diag = canary_seqs.len().min(6);
+        let residency = |eng: &Inkling2Engine<CudaBackend>| -> (usize, Vec<usize>) {
+            let table = eng.tide.scheduler.cache.gpu_slot_table();
+            let per: Vec<usize> = (0..n_phys)
+                .map(|ip| (0..n_exp).filter(|&e| table[ip * n_exp + e] == u32::MAX).count())
+                .collect();
+            (per.iter().sum(), per)
+        };
+        // One full (no boundary cache) or Coda-cached pass over the first `n_diag` canaries.
+        let mut run_pass = |eng: &mut Inkling2Engine<CudaBackend>,
+                            use_cache: bool|
+         -> Result<(Vec<(Vec<u32>, Vec<f32>)>, Vec<Vec<f32>>, f64), Box<dyn std::error::Error>> {
+            let (t0w, s0w) = {
+                let tel = &eng.tide.scheduler.telemetry;
+                (tel.prefill_weight_total, tel.prefill_weight_skipped)
+            };
+            let mut tops = Vec::with_capacity(n_diag);
+            let mut lps = Vec::with_capacity(n_diag);
+            for ci in 0..n_diag {
+                let (ref ids, p_len) = canary_seqs[ci];
+                let tap_cfg = DreamTapConfig {
+                    pos_start: p_len - 1,
+                    pos_end: ids.len() - 1,
+                    min_layer: 0,
+                    logical_layers: Vec::new(),
+                    capture_layers: false,
+                    capture_moe_tmp: false,
+                    moe_tmp_min_logical: coda_logical_base,
+                    pass_patch: None,
+                };
+                let cap = match (use_cache, can_boundaries[ci].as_ref()) {
+                    (true, Some(bnd)) => eng.prefill_from_coda_boundary(ids, tap_cfg, bnd)?,
+                    _ => eng.prefill_with_dream_tap(ids, tap_cfg)?,
+                };
+                let g = eng.unembed_logp_ent_top64_with_scratch(&unembed_sc, &cap.final_normed, &ids[p_len..], true)?;
+                tops.push((g.top_ids, g.top_probs));
+                lps.push(g.logps);
+            }
+            let tel = &eng.tide.scheduler.telemetry;
+            let dt = tel.prefill_weight_total - t0w;
+            let skipped_pct = if dt > 0.0 { 100.0 * (tel.prefill_weight_skipped - s0w) / dt } else { 0.0 };
+            Ok((tops, lps, skipped_pct))
+        };
+        let compare = |a: &[(Vec<u32>, Vec<f32>)], a_lp: &[Vec<f32>], b: &[(Vec<u32>, Vec<f32>)], b_lp: &[Vec<f32>]| -> (f64, f64, f64) {
+            let mut kl = 0.0f64;
+            let mut dsum = 0.0f64;
+            let mut flips = 0usize;
+            let mut n = 0usize;
+            for ci in 0..a.len() {
+                let rows = a_lp[ci].len();
+                kl += compute_top64_forward_kl(&a[ci].0, &a[ci].1, &b[ci].0, &b[ci].1, rows);
+                for r in 0..rows {
+                    dsum += ((a_lp[ci][r] - b_lp[ci][r]) as f64).abs();
+                    if a[ci].0[r * 64] != b[ci].0[r * 64] {
+                        flips += 1;
+                    }
+                    n += 1;
+                }
+            }
+            (kl / a.len().max(1) as f64, dsum / n.max(1) as f64, 100.0 * flips as f64 / n.max(1) as f64)
+        };
+        let ref0: Vec<(Vec<u32>, Vec<f32>)> = can_ref_top[..n_diag].to_vec();
+        let ref0_lp: Vec<Vec<f32>> = can_ref_lps[..n_diag].to_vec();
+
+        println!("\n=== [tsuki KL-Floor Control] Canary KL with ZERO update applied ({n_diag} anchors) ===");
+        let (miss, per) = residency(&engine);
+        println!("  VRAM-resident experts: {}/{} (missing per layer: {:?})", n_phys * n_exp - miss, n_phys * n_exp, per);
+        println!("  rescue_policy = {:?} (non-resident experts are {})", engine.tide.scheduler.tide_cfg.rescue_policy,
+            if matches!(engine.tide.scheduler.tide_cfg.rescue_policy, RescuePolicy::Exact) { "staged exactly" } else { "SKIPPED + renormalized" });
+        for (label, use_cache) in [("full recompute #1", false), ("full recompute #2", false), ("L17 boundary cache", true)] {
+            let (tops, lps, sk) = run_pass(&mut engine, use_cache)?;
+            let (kl, dlp, fl) = compare(&ref0, &ref0_lp, &tops, &lps);
+            println!("  [as-configured] {label:20} vs Phase-0 ref | KL={kl:.6} | mean|dlogp|={dlp:.5} | top1 flips={fl:.2}% | skipped expert mass={sk:.2}%");
+        }
+        engine.tide.scheduler.tide_cfg.rescue_policy = RescuePolicy::Exact;
+        let (ex_tops, ex_lps, sk) = run_pass(&mut engine, false)?;
+        let (kl, dlp, fl) = compare(&ref0, &ref0_lp, &ex_tops, &ex_lps);
+        println!("  [Exact]         new exact reference  vs Phase-0 ref | KL={kl:.6} | mean|dlogp|={dlp:.5} | top1 flips={fl:.2}% | skipped expert mass={sk:.2}%");
+        for label in ["full recompute #1", "full recompute #2"] {
+            let (tops, lps, sk) = run_pass(&mut engine, false)?;
+            let (kl, dlp, fl) = compare(&ex_tops, &ex_lps, &tops, &lps);
+            println!("  [Exact]         {label:20} vs Exact ref   | KL={kl:.6} | mean|dlogp|={dlp:.5} | top1 flips={fl:.2}% | skipped expert mass={sk:.2}%");
+        }
+        let (miss, _) = residency(&engine);
+        println!("  VRAM-resident experts after diag: {}/{}", n_phys * n_exp - miss, n_phys * n_exp);
+        println!("==========================================================================\n");
+        return Ok(());
     }
 
     // Download compact sketches once -> CPU QR -> upload U0 -> free U0 sketches!
@@ -982,6 +1123,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         is_cal_dream[di] = true;
     }
     let mut dream_boundaries: Vec<Option<CodaBoundarySnapshot>> = (0..dream_seqs.len()).map(|_| None).collect();
+    let mut dream_routes: Vec<Option<Arc<RouteTrace>>> = (0..dream_seqs.len()).map(|_| None).collect();
 
     let d_q_sk: Vec<Option<DeviceBuf>> = targets
         .iter()
@@ -1027,6 +1169,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         upload_f32_to_device(&*backend, gpu_ctx.d_g_rand, &g_host, stream)?;
 
+        engine.set_dream_route_record(is_cal_dream[di]);
         let cap = engine.prefill_with_gpu_stream_and_boundary(
             &item.ids,
             DreamTapConfig {
@@ -1094,7 +1237,11 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         item.weights = pb.weights;
         item.dh_coda = pb.dh_coda;
         dream_boundaries[di] = cap.coda_boundary;
+        dream_routes[di] = engine
+            .take_dream_route_trace()
+            .map(|t| Arc::new(deep_only_trace(&t, coda_logical_base)));
     }
+    engine.set_dream_route_record(false);
 
     // Run Exact Leave-One-Trajectory-Out Ridge Value Critic Diagnostic (~15ms on CPU!)
     let critic_preds = fit_and_eval_loo_ridge_critic(&critic_feats, &dream_seqs, critic_feat_dim, 0.25);
@@ -1395,13 +1542,13 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     // In `--coda-only` mode, patch BF16 `wo`/`gate` + F32 `router` directly in Stage 3 & Stage 4
     // for 100% bit-for-bit train-serve parity with SmallTide's `DenseOverlay`!
     // In Full-48L mode, keep F32 Additive LoRA side-branch (zero upload across 54 targets).
-    let use_bf16_bake_eval = args.coda_only;
+    let bake_mode = std::cell::Cell::new(args.coda_only);
     let mut active_baked_scales = vec![0.0f32; n_phys];
 
     let mut set_block_scales = |eng: &mut Inkling2Engine<CudaBackend>,
                                 block_scales: &[f32]|
      -> Result<(), Box<dyn std::error::Error>> {
-        if use_bf16_bake_eval {
+        if bake_mode.get() {
             if let Some(lr) = eng.dream_lora_mut() {
                 lr.scales.fill(0.0);
             }
@@ -1466,11 +1613,18 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     // Helper: measure Canary KL on first `n_can` anchors (uses L17 boundary cache automatically when possible!)
     let eval_can_kl = |eng: &mut Inkling2Engine<CudaBackend>,
                        n_can: usize,
-                       use_coda_cache: bool|
+                       use_coda_cache: bool,
+                       route_mode: u8|
      -> Result<f64, Box<dyn std::error::Error>> {
         let mut kl_sum = 0.0f64;
         for ci in 0..n_can {
             let (ref ids, p_len) = canary_seqs[ci];
+            // 0 = live Top-8, 1 = upstream-of-Coda pinned (the guard), 2 = every layer pinned.
+            eng.set_dream_route_replay(match route_mode {
+                1 => can_routes_deep[ci].clone(),
+                2 => can_routes[ci].clone(),
+                _ => None,
+            });
             let tap_cfg = DreamTapConfig {
                 pos_start: p_len - 1,
                 pos_end: ids.len() - 1,
@@ -1490,6 +1644,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 eng.prefill_with_dream_tap(ids, tap_cfg)?
             };
+            eng.set_dream_route_replay(None);
             let g_out = eng.unembed_logp_ent_top64_with_scratch(&unembed_sc, &cap.final_normed, &ids[p_len..], true)?;
             let (ref r_ids, ref r_probs) = can_ref_top[ci];
             let seq_kl = compute_top64_forward_kl(
@@ -1519,7 +1674,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             let mut bsc = vec![0.0f32; blocks.len()];
             bsc[1] = sc;
             set_block_scales(&mut engine, &bsc)?;
-            let kl_f32 = eval_can_kl(&mut engine, ab_can_n, false)?;
+            let kl_f32 = eval_can_kl(&mut engine, ab_can_n, false, 0)?;
 
             // 2. BF16 Direct Merge (disable F32 side-branch, patch BF16 weights on GPU, then restore)
             let zeros = vec![0.0f32; blocks.len()];
@@ -1531,7 +1686,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 let ga_p = apply_lowrank_to_bf16(&pm.gate_bf16, &adapters[t_idxs[1]], sc);
                 engine.patch_layer_weights(ip, Some(&wo_p), Some(&ga_p), None)?;
             }
-            let kl_bf16 = eval_can_kl(&mut engine, ab_can_n, false)?;
+            let kl_bf16 = eval_can_kl(&mut engine, ab_can_n, false, 0)?;
             for &ip in &blocks[1].layers {
                 let pm = &phys_meta[ip];
                 engine.patch_layer_weights(ip, Some(&pm.wo_bf16), Some(&pm.gate_bf16), None)?;
@@ -1554,7 +1709,74 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // =========================================================================
-    // STAGE 3: On-GPU Equal-KL Huberized Non-Negative Method X (with L17 Boundary Cache!)
+    // OPTIONAL CONTROLLED A/B (`--route-ab`): live Top-8 routing vs frozen expert sets, on the
+    // SAME adapter and the SAME Canary inputs, across three decades of step size. A smooth
+    // (systematic) response has KL ~ scale^2; a routing avalanche has KL independent of scale.
+    // =========================================================================
+    let mut route_ab_rows: Vec<Value> = Vec::new();
+    if args.route_ab {
+        let t_ab = Instant::now();
+        let ab_can_n = canary_seqs.len().min(4);
+        let test_scales = [0.0f32, 0.0003, 0.03, 0.3, 1.0, 2.0];
+        for (bi, blk) in blocks.iter().enumerate() {
+            let deep = blk.layers.iter().any(|&ip| ip < coda_start);
+            if args.coda_only || !(deep || bi + 1 == blocks.len()) {
+                continue;
+            }
+            println!("\n[tsuki-route-AB] {} — same adapter, same {} Canary anchors:", blk.name, ab_can_n);
+            for &sc in &test_scales {
+                let mut bsc = vec![0.0f32; blocks.len()];
+                bsc[bi] = sc;
+                set_block_scales(&mut engine, &bsc)?;
+                // Live pass: record the routes it actually takes, to count Top-8 set flips.
+                let mut kl_live = 0.0f64;
+                let mut flip_sum = 0.0f64;
+                engine.set_dream_route_record(true);
+                for ci in 0..ab_can_n {
+                    let (ref ids, p_len) = canary_seqs[ci];
+                    let tap_cfg = DreamTapConfig {
+                        pos_start: p_len - 1,
+                        pos_end: ids.len() - 1,
+                        min_layer: 0,
+                        logical_layers: Vec::new(),
+                        capture_layers: false,
+                        capture_moe_tmp: false,
+                        moe_tmp_min_logical: coda_logical_base,
+                        pass_patch: None,
+                    };
+                    let cap = engine.prefill_with_dream_tap(ids, tap_cfg)?;
+                    let g = engine.unembed_logp_ent_top64_with_scratch(&unembed_sc, &cap.final_normed, &ids[p_len..], true)?;
+                    let (ref r_ids, ref r_probs) = can_ref_top[ci];
+                    kl_live += compute_top64_forward_kl(r_ids, r_probs, &g.top_ids, &g.top_probs, g.logps.len());
+                    if let (Some(tr), Some(rf)) = (engine.take_dream_route_trace(), can_routes[ci].as_ref()) {
+                        flip_sum += rf.set_flip_fraction(&tr);
+                    }
+                }
+                engine.set_dream_route_record(false);
+                kl_live /= ab_can_n.max(1) as f64;
+                let flip_pct = 100.0 * flip_sum / ab_can_n.max(1) as f64;
+                let kl_guard = eval_can_kl(&mut engine, ab_can_n, false, 1)?;
+                let kl_frozen = eval_can_kl(&mut engine, ab_can_n, false, 2)?;
+                println!(
+                    "  sc={:7.4} | KL(live)={:.7} | Top-8 set flips={:6.3}% of (layer,token) cells | KL(upstream pinned, Coda live)={:.7} | KL(all pinned)={:.7}",
+                    sc, kl_live, flip_pct, kl_guard, kl_frozen
+                );
+                route_ab_rows.push(serde_json::json!({
+                    "block": blk.name,
+                    "scale": sc,
+                    "kl_live": (kl_live * 1e7).round() / 1e7,
+                    "top8_set_flip_pct": (flip_pct * 1e3).round() / 1e3,
+                    "kl_upstream_pinned": (kl_guard * 1e7).round() / 1e7,
+                    "kl_all_pinned": (kl_frozen * 1e7).round() / 1e7,
+                }));
+            }
+        }
+        set_block_scales(&mut engine, &vec![0.0f32; blocks.len()])?;
+        println!("[tsuki-route-AB] Done in {:.2}s\n", t_ab.elapsed().as_secs_f64());
+    }
+
+    // =========================================================================
+    // STAGE 3: Non-Negative Method X on per-block forward probes (with L17 Boundary Cache!)
     // =========================================================================
     let t3 = Instant::now();
     let n_blk = blocks.len();
@@ -1583,95 +1805,142 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut blk_raw_gains: Vec<f64> = vec![0.0; n_blk];
 
     println!(
-        "[tsuki] Stage 3 (F32 Additive LoRA + L17 Boundary Cache + {}, {} blocks):",
-        if args.coda_only { "Raw-Drift Method X QP (beta_can=20)" } else { "Equal-KL Method X QP" },
+        "[tsuki] Stage 3 ({} routes + L17 Boundary Cache + {}, {} blocks):",
+        if frozen_routes { "frozen" } else { "live" },
+        if args.coda_only || frozen_routes { "KL-TRPO Method X QP" } else { "Equal-KL Method X QP" },
         n_blk
     );
+    let mut probe_eps_used: Vec<f32> = blocks.iter().map(|b| b.probe_eps).collect();
+    let mut blk_floors: Vec<f64> = vec![0.0; n_blk];
+    let mut blk_gain_t: Vec<f64> = vec![0.0; n_blk];
     for (bi, blk) in blocks.iter().enumerate() {
-        let pe = blk.probe_eps;
-        let mut sc = vec![0.0f32; n_blk];
-        sc[bi] = pe;
-        let use_cache = is_coda_only_scales(&sc);
-        set_block_scales(&mut engine, &sc)?;
-
-        let mut raw_dlp = Vec::with_capacity(n_drm_tok);
-        for &di in &cal_dream_idx {
-            let item = &dream_seqs[di];
-            let tap_cfg = DreamTapConfig {
-                pos_start: item.p_len - 1,
-                pos_end: item.ids.len() - 1,
-                min_layer: 0,
-                logical_layers: Vec::new(),
-                capture_layers: false,
-                capture_moe_tmp: false,
-                moe_tmp_min_logical: coda_logical_base,
-                pass_patch: None,
-            };
-            let cap = if use_cache {
-                if let Some(ref bnd) = dream_boundaries[di] {
-                    engine.prefill_from_coda_boundary(&item.ids, tap_cfg, bnd)?
-                } else {
-                    engine.prefill_with_dream_tap(&item.ids, tap_cfg)?
-                }
-            } else {
-                engine.prefill_with_dream_tap(&item.ids, tap_cfg)?
-            };
-            let g_out = engine.unembed_logp_ent_top64_with_scratch(
-                &unembed_sc,
-                &cap.final_normed,
-                &item.ids[item.p_len..],
-                false,
-            )?;
-            for (&ln, &lo) in g_out.logps.iter().zip(item.logps.iter()) {
-                raw_dlp.push(ln - lo);
-            }
+        let mut pe = blk.probe_eps;
+        let mut attempt = 0usize;
+        // Upstream of Coda, even with pinned routes a residual step-size-independent KL remains
+        // (activation/KV quantization re-rolls). Measure it with a placebo step (1/1000 of the
+        // probe) so the probe can be sized by, and the QP curvature taken from, the EXCESS KL.
+        let deep = blk.layers.iter().any(|&ip| ip < coda_start);
+        let mut floor_kl = 0.0f64;
+        if frozen_routes && deep {
+            let mut sc = vec![0.0f32; n_blk];
+            sc[bi] = pe * 1.0e-3;
+            set_block_scales(&mut engine, &sc)?;
+            floor_kl = eval_can_kl(&mut engine, cal_can_n, false, 1)?;
         }
+        blk_floors[bi] = floor_kl;
+        let (raw_dlp, raw_dh, probe_kl) = loop {
+            let mut sc = vec![0.0f32; n_blk];
+            sc[bi] = pe;
+            let use_cache = is_coda_only_scales(&sc);
+            set_block_scales(&mut engine, &sc)?;
 
-        let mut raw_dh = Vec::with_capacity(n_can_dim);
-        let mut kl_sum = 0.0f64;
-        for ci in 0..cal_can_n {
-            let (ref ids, p_len) = canary_seqs[ci];
-            let tap_cfg = DreamTapConfig {
-                pos_start: p_len - 1,
-                pos_end: ids.len() - 1,
-                min_layer: 0,
-                logical_layers: Vec::new(),
-                capture_layers: false,
-                capture_moe_tmp: false,
-                moe_tmp_min_logical: coda_logical_base,
-                pass_patch: None,
-            };
-            let cap = if use_cache {
-                if let Some(ref bnd) = can_boundaries[ci] {
-                    engine.prefill_from_coda_boundary(ids, tap_cfg, bnd)?
-                } else {
-                    engine.prefill_with_dream_tap(ids, tap_cfg)?
+            let mut raw_dh = Vec::with_capacity(n_can_dim);
+            let mut kl_sum = 0.0f64;
+            for ci in 0..cal_can_n {
+                let (ref ids, p_len) = canary_seqs[ci];
+                let tap_cfg = DreamTapConfig {
+                    pos_start: p_len - 1,
+                    pos_end: ids.len() - 1,
+                    min_layer: 0,
+                    logical_layers: Vec::new(),
+                    capture_layers: false,
+                    capture_moe_tmp: false,
+                    moe_tmp_min_logical: coda_logical_base,
+                    pass_patch: None,
+                };
+                engine.set_dream_route_replay(if frozen_routes { can_routes_deep[ci].clone() } else { None });
+                let cap = match (use_cache, can_boundaries[ci].as_ref()) {
+                    (true, Some(bnd)) => engine.prefill_from_coda_boundary(ids, tap_cfg, bnd)?,
+                    _ => engine.prefill_with_dream_tap(ids, tap_cfg)?,
+                };
+                engine.set_dream_route_replay(None);
+                let g_out = engine.unembed_logp_ent_top64_with_scratch(
+                    &unembed_sc,
+                    &cap.final_normed,
+                    &ids[p_len..],
+                    true,
+                )?;
+                let (ref r_ids, ref r_probs) = can_ref_top[ci];
+                kl_sum += compute_top64_forward_kl(
+                    r_ids,
+                    r_probs,
+                    &g_out.top_ids,
+                    &g_out.top_probs,
+                    g_out.logps.len(),
+                );
+
+                let hs = subsample_hidden(&cap.final_normed, cap.rows, h, 64);
+                for (&hn, &ho) in hs.iter().zip(can_ref_hiddens[ci].iter()) {
+                    raw_dh.push(hn - ho);
                 }
-            } else {
-                engine.prefill_with_dream_tap(ids, tap_cfg)?
-            };
-            let g_out = engine.unembed_logp_ent_top64_with_scratch(
-                &unembed_sc,
-                &cap.final_normed,
-                &ids[p_len..],
-                true,
-            )?;
-            let (ref r_ids, ref r_probs) = can_ref_top[ci];
-            kl_sum += compute_top64_forward_kl(
-                r_ids,
-                r_probs,
-                &g_out.top_ids,
-                &g_out.top_probs,
-                g_out.logps.len(),
-            );
-
-            let hs = subsample_hidden(&cap.final_normed, cap.rows, h, 64);
-            for (&hn, &ho) in hs.iter().zip(can_ref_hiddens[ci].iter()) {
-                raw_dh.push(hn - ho);
             }
-        }
+            let probe_kl = (kl_sum / cal_can_n.max(1) as f64).max(1e-8);
 
-        let probe_kl = (kl_sum / cal_can_n.max(1) as f64).max(1e-8);
+            // Size the probe by its measured KL instead of a hand-tuned per-depth eps: Coda blocks
+            // land in the linear regime; upstream blocks get a budget-scale probe whose excess KL
+            // (and whose gain) stand clear of the placebo floor.
+            if frozen_routes && attempt < 3 {
+                let excess = probe_kl - floor_kl;
+                let (lo, hi, target) = if deep {
+                    let m = args.max_can_kl as f64;
+                    (0.2 * m, 0.8 * m, 0.45 * m)
+                } else {
+                    (2.5e-5, 4.0e-4, 1.0e-4)
+                };
+                if !(lo..=hi).contains(&excess) {
+                    let f = (target / excess.max(target / 16.0)).sqrt().clamp(0.25, 4.0) as f32;
+                    let new_pe = (pe * f).clamp(1.0e-3, 6.0);
+                    if (new_pe - pe).abs() > 0.02 * pe {
+                        println!(
+                            "  {:20} | eps={:.4} gave probe_KL={:.7} (floor {:.7}) -> eps={:.4}",
+                            blk.name, pe, probe_kl, floor_kl, new_pe
+                        );
+                        pe = new_pe;
+                        attempt += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let mut raw_dlp = Vec::with_capacity(n_drm_tok);
+            for &di in &cal_dream_idx {
+                let item = &dream_seqs[di];
+                let tap_cfg = DreamTapConfig {
+                    pos_start: item.p_len - 1,
+                    pos_end: item.ids.len() - 1,
+                    min_layer: 0,
+                    logical_layers: Vec::new(),
+                    capture_layers: false,
+                    capture_moe_tmp: false,
+                    moe_tmp_min_logical: coda_logical_base,
+                    pass_patch: None,
+                };
+                engine.set_dream_route_replay(if frozen_routes { dream_routes[di].clone() } else { None });
+                let cap = match (use_cache, dream_boundaries[di].as_ref()) {
+                    (true, Some(bnd)) => engine.prefill_from_coda_boundary(&item.ids, tap_cfg, bnd)?,
+                    _ => engine.prefill_with_dream_tap(&item.ids, tap_cfg)?,
+                };
+                engine.set_dream_route_replay(None);
+                let g_out = engine.unembed_logp_ent_top64_with_scratch(
+                    &unembed_sc,
+                    &cap.final_normed,
+                    &item.ids[item.p_len..],
+                    false,
+                )?;
+                for (&ln, &lo) in g_out.logps.iter().zip(item.logps.iter()) {
+                    raw_dlp.push(ln - lo);
+                }
+            }
+            break (raw_dlp, raw_dh, probe_kl);
+        };
+        probe_eps_used[bi] = pe;
+        // Curvature from the excess KL; never trust an excess that is inside the floor's own noise.
+        let probe_kl = if deep && frozen_routes {
+            (probe_kl - floor_kl).max(0.25 * floor_kl).max(1e-8)
+        } else {
+            probe_kl
+        };
+
         let sqrt_kl = probe_kl.sqrt();
         blk_kls[bi] = probe_kl;
         kl_unit_scales[bi] = (pe as f64) / sqrt_kl;
@@ -1701,10 +1970,31 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             .map(|(&u, (&w, &a))| (u as f64) * (w as f64) * (a as f64))
             .sum::<f64>()
             / n_drm_tok as f64;
-        blk_raw_gains[bi] = raw_gain;
+        // Sequence-clustered standard error of the gain (tokens of one rollout are correlated).
+        let mut seq_gain: Vec<f64> = Vec::with_capacity(cal_dream_idx.len());
+        let mut off = 0usize;
+        for &di in &cal_dream_idx {
+            let n_t = dream_seqs[di].weights.len();
+            let mut sg = 0.0f64;
+            for t in off..(off + n_t).min(raw_dlp.len()) {
+                sg += (raw_dlp[t] as f64) * (w_vec[t] as f64) * (a_vec[t] as f64);
+            }
+            seq_gain.push(sg);
+            off += n_t;
+        }
+        let n_seq = seq_gain.len().max(2) as f64;
+        let sg_mean = seq_gain.iter().sum::<f64>() / n_seq;
+        let sg_var = seq_gain.iter().map(|v| (v - sg_mean) * (v - sg_mean)).sum::<f64>() / (n_seq - 1.0);
+        let gain_se = (sg_var * n_seq).sqrt() / n_drm_tok as f64 / pe as f64;
+        let t_stat = raw_gain / gain_se.max(1e-12);
+        blk_gain_t[bi] = t_stat;
+        // Upstream blocks are measured through re-rolled quantization noise: credit them only with
+        // the one-sigma lower confidence bound of their gain.
+        let credited = if deep && frozen_routes { (raw_gain - gain_se).max(0.0) } else { raw_gain };
+        blk_raw_gains[bi] = credited;
         println!(
-            "  {:20} | eps={:.2} | d_gain/eps={:+.6} | probe_KL={:.6} | Fisher_SNR(g/sqrtKL)={:+.5}",
-            blk.name, pe, raw_gain, probe_kl, snr
+            "  {:20} | eps={:.4} | d_gain/eps={:+.6} (t={:+.2}, credited {:+.6}) | excess_KL={:.6} floor={:.6} | Fisher_SNR(g/sqrtKL)={:+.5}",
+            blk.name, pe, raw_gain, t_stat, credited, probe_kl, floor_kl, snr
         );
     }
 
@@ -1716,7 +2006,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut gamma_phys_unit = vec![0.0f32; n_blk];
     let mut gamma_kl_share = vec![0.0f64; n_blk];
 
-    if args.coda_only {
+    if args.coda_only || frozen_routes {
         // Exact Scale-Invariant KL-Calibrated TRPO Layer QP (zero magic scale constants!):
         //   H_ij = (sqrt(KL_i)/pe_i) * (sqrt(KL_j)/pe_j) * (cos(c_i, c_j) + 0.15 * delta_ij)
         // Diagonal H_ii = 1.15 * KL_i / pe_i^2 matches TRUE measured Canary KL curvature,
@@ -1733,7 +2023,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
         let s_kl: Vec<f64> = (0..n_blk)
-            .map(|i| blk_kls[i].sqrt() / (blocks[i].probe_eps as f64).max(1e-6))
+            .map(|i| blk_kls[i].sqrt() / (probe_eps_used[i] as f64).max(1e-6))
             .collect();
         let damp = 0.15f64;
         for i in 0..n_blk {
@@ -1749,7 +2039,56 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 h_mat[j * n_blk + i] = val;
             }
         }
-        let gamma_raw = solve_nnqp(&h_mat, &rhs, n_blk, 1200);
+        let mut gamma_raw = solve_nnqp(&h_mat, &rhs, n_blk, 1200);
+        // Coda KL cap: a pure gain-per-KL allocation hands Coda (strong, noise-free probes) nearly
+        // the whole budget and starves everything upstream. Solve the two groups separately and
+        // split the budget explicitly, so the upstream layers always get their reserved share.
+        let cap = args.coda_kl_cap.clamp(0.0, 1.0) as f64;
+        if !args.coda_only && cap < 1.0 {
+            let is_deep: Vec<bool> =
+                blocks.iter().map(|b| b.layers.iter().any(|&ip| ip < coda_start)).collect();
+            let solve_group = |want_deep: bool| -> (Vec<f64>, f64) {
+                let idx: Vec<usize> = (0..n_blk).filter(|&i| is_deep[i] == want_deep).collect();
+                let m = idx.len();
+                let mut g = vec![0.0f64; n_blk];
+                if m == 0 {
+                    return (g, 0.0);
+                }
+                let mut hh = vec![0.0f64; m * m];
+                let mut rr = vec![0.0f64; m];
+                for (a, &i) in idx.iter().enumerate() {
+                    rr[a] = rhs[i];
+                    for (b, &j) in idx.iter().enumerate() {
+                        hh[a * m + b] = h_mat[i * n_blk + j];
+                    }
+                }
+                let sol = solve_nnqp(&hh, &rr, m, 1200);
+                let mut k = 0.0f64;
+                for a in 0..m {
+                    for b in 0..m {
+                        k += sol[a] * hh[a * m + b] * sol[b];
+                    }
+                    g[idx[a]] = sol[a];
+                }
+                (g, k)
+            };
+            let (g_deep, k_deep) = solve_group(true);
+            let (g_coda, k_coda) = solve_group(false);
+            if k_deep > 1e-18 && k_coda > 1e-18 {
+                let a_c = (cap / k_coda).sqrt();
+                let a_d = ((1.0 - cap) / k_deep).sqrt();
+                for i in 0..n_blk {
+                    gamma_raw[i] = a_c * g_coda[i] + a_d * g_deep[i];
+                }
+                println!(
+                    "  [coda-kl-cap] Coda capped at {:.0}% of the KL budget; {:.0}% reserved upstream of Coda",
+                    cap * 100.0,
+                    (1.0 - cap) * 100.0
+                );
+            } else if k_deep <= 1e-18 {
+                println!("  [coda-kl-cap] no upstream block has a credited positive gain; nothing to reserve");
+            }
+        }
         // Scale gamma_phys_unit so that the predicted quadratic Canary KL at tau=1.0 equals 0.55 * max_can_kl!
         let mut pred_kl = 0.0f64;
         for i in 0..n_blk {
@@ -1763,10 +2102,10 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             0.0
         };
-        let kl_w_sum: f64 = (0..n_blk).map(|i| gamma_raw[i] * s_kl[i]).sum();
+        let kl_w_sum: f64 = (0..n_blk).map(|i| gamma_raw[i] * gamma_raw[i] * h_mat[i * n_blk + i]).sum();
         for i in 0..n_blk {
             gamma_phys_unit[i] = (gamma_raw[i] * unit_mult) as f32;
-            gamma_kl_share[i] = (gamma_raw[i] * s_kl[i]) / kl_w_sum.max(1e-12);
+            gamma_kl_share[i] = gamma_raw[i] * gamma_raw[i] * h_mat[i * n_blk + i] / kl_w_sum.max(1e-18);
         }
     } else {
         let beta_can = 1.0f64;
@@ -1820,7 +2159,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     // =========================================================================
     let t4 = Instant::now();
     let eval_can_n = canary_seqs.len().min(10);
-    let taus: &[f32] = if args.coda_only {
+    let taus: &[f32] = if args.coda_only || frozen_routes {
         &[0.25, 0.50, 1.00, 1.50, 2.00, 2.50]
     } else {
         &[0.35, 0.65, 1.00, 1.40, 1.90, 2.50]
@@ -1831,6 +2170,19 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_ok_tau = 0.0f32;
     let mut first_fail_tau: Option<f32> = None;
 
+    // Re-roll floor of the COMBINED direction (two placebo draws at ~1/1000 step). It is zero
+    // when only Coda moves. `--kl-floor-credit` decides how much of it the guard forgives.
+    let mut comb_floor = 0.0f64;
+    if frozen_routes && !is_coda_only_scales(&gamma_phys_unit) {
+        for &f in &[1.0e-3f32, 2.0e-3] {
+            let sc: Vec<f32> = gamma_phys_unit.iter().map(|&g| f * g).collect();
+            set_block_scales(&mut engine, &sc)?;
+            comb_floor += 0.5 * eval_can_kl(&mut engine, eval_can_n, false, 1)?;
+        }
+        set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
+    }
+    let floor_credit = (args.kl_floor_credit.clamp(0.0, 1.0) as f64 * comb_floor) as f32;
+
     let mut eval_tau = |eng: &mut Inkling2Engine<CudaBackend>,
                         tau: f32|
      -> Result<(bool, f32, f32), Box<dyn std::error::Error>> {
@@ -1838,8 +2190,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         let use_cache = is_coda_only_scales(&sc);
         set_block_scales(eng, &sc)?;
 
-        let mean_kl = eval_can_kl(eng, eval_can_n, use_cache)? as f32;
-        if mean_kl > args.max_can_kl {
+        let mean_kl = eval_can_kl(eng, eval_can_n, use_cache, if frozen_routes { 1 } else { 0 })? as f32;
+        if mean_kl - floor_credit > args.max_can_kl {
             println!(
                 "  tau={:4.2} | surr_all=  (skip) | can_k3_kl={:.6} | SKIP_KL",
                 tau, mean_kl
@@ -1860,6 +2212,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 moe_tmp_min_logical: coda_logical_base,
                 pass_patch: None,
             };
+            eng.set_dream_route_replay(if frozen_routes { dream_routes[di].clone() } else { None });
             let cap = if use_cache {
                 if let Some(ref bnd) = dream_boundaries[di] {
                     eng.prefill_from_coda_boundary(&item.ids, tap_cfg, bnd)?
@@ -1869,6 +2222,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 eng.prefill_with_dream_tap(&item.ids, tap_cfg)?
             };
+            eng.set_dream_route_replay(None);
             let g_out = eng.unembed_logp_ent_top64_with_scratch(
                 &unembed_sc,
                 &cap.final_normed,
@@ -1892,7 +2246,13 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         Ok((true, mean_surr, mean_kl))
     };
 
-    println!("[tsuki] Stage 4 (F32 Additive LoRA Ray Line Search, hard KL <= {:.4}):", args.max_can_kl);
+    println!(
+        "[tsuki] Stage 4 (Ray Line Search, hard {} Canary KL <= {:.4}; re-roll floor of this direction={:.6}, forgiven={:.6}):",
+        if frozen_routes { "upstream-pinned" } else { "live" },
+        args.max_can_kl,
+        comb_floor,
+        floor_credit
+    );
     for &tau in taus {
         let (ok, mean_surr, mean_kl) = eval_tau(&mut engine, tau)?;
         if ok {
@@ -1936,6 +2296,49 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         best_surr,
         best_kl
     );
+
+    // =========================================================================
+    // POST-SELECTION AUDIT (frozen-route mode): what does the chosen step look like with live
+    // routing, how much of that is step-size-independent jitter, and does it survive the BF16
+    // bake that SmallTide's `DenseOverlay` applies at serve time?
+    // =========================================================================
+    let mut audit_kl_live = f64::NAN;
+    let mut audit_kl_floor = f64::NAN;
+    let mut audit_bake: Option<(bool, f32, f32)> = None;
+    let mut audit_placebo_bake_live = f64::NAN;
+    if frozen_routes && best_tau > 0.0 {
+        let sc: Vec<f32> = gamma_phys_unit.iter().map(|&g| best_tau * g).collect();
+        let use_cache = is_coda_only_scales(&sc);
+        if !bake_mode.get() {
+            // Entering bake mode zeroes the F32 side-branch; leaving it must first restore the
+            // original BF16 weights (done by the zero-scale call while still in bake mode).
+            println!("[tsuki] Audit: BF16-baked weights (serve-time parity) at tau={:.2}:", best_tau);
+            bake_mode.set(true);
+            audit_bake = Some(eval_tau(&mut engine, best_tau)?);
+            if args.placebo_scale > 0.0 {
+                // The exported placebo as SmallTide will serve it: BF16-baked, live routing.
+                let sc_p: Vec<f32> = sc.iter().map(|&v| v * args.placebo_scale).collect();
+                set_block_scales(&mut engine, &sc_p)?;
+                audit_placebo_bake_live = eval_can_kl(&mut engine, eval_can_n, use_cache, 0)?;
+                println!(
+                    "[tsuki] Audit: BF16-baked placebo ({}x step) live KL={:.6}",
+                    args.placebo_scale, audit_placebo_bake_live
+                );
+            }
+            set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
+            bake_mode.set(false);
+        }
+        set_block_scales(&mut engine, &sc)?;
+        audit_kl_live = eval_can_kl(&mut engine, eval_can_n, use_cache, 0)?;
+        let sc_tiny: Vec<f32> = sc.iter().map(|&v| v * 1.0e-3).collect();
+        set_block_scales(&mut engine, &sc_tiny)?;
+        audit_kl_floor = eval_can_kl(&mut engine, eval_can_n, use_cache, 0)?;
+        set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
+        println!(
+            "[tsuki] Audit: guard KL={:.6} | live KL={:.6} | live KL of the SAME direction at 1/1000 step (re-roll floor)={:.6}",
+            best_kl, audit_kl_live, audit_kl_floor
+        );
+    }
 
     // Clean up F32 LoRA side-branch & reusable unembed scratch GPU buffers
     engine.set_dream_lora(None);
@@ -2000,6 +2403,14 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         save_overlay_safetensors(&args.out_overlay, &adapters, &vec![0.0f32; adapters.len()], &meta)?
     };
     let size_mb = bytes_written as f64 / (1024.0 * 1024.0);
+    if args.placebo_scale > 0.0 && prev_overlay_map.is_none() && !active_adapters.is_empty() {
+        let p_scales: Vec<f32> = active_scales.iter().map(|&v| v * args.placebo_scale).collect();
+        let p_path = args.out_overlay.with_extension("placebo.safetensors");
+        let mut p_meta = meta.clone();
+        p_meta.insert("placebo_scale".into(), format!("{}", args.placebo_scale));
+        save_overlay_safetensors(&p_path, &active_adapters, &p_scales, &p_meta)?;
+        println!("[tsuki] Placebo overlay ({}x step) -> {}", args.placebo_scale, p_path.display());
+    }
 
     let block_summary: Vec<Value> = blocks
         .iter()
@@ -2007,6 +2418,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         .map(|(bi, blk)| {
             serde_json::json!({
                 "block": blk.name,
+                "probe_eps": probe_eps_used[bi],
+                "probe_floor_kl": (blk_floors[bi] * 1e7).round() / 1e7,
+                "gain_t_stat": (blk_gain_t[bi] * 100.0).round() / 100.0,
                 "probe_kl": (blk_kls[bi] * 1e6).round() / 1e6,
                 "fisher_snr": (blk_snrs[bi] * 1e5).round() / 1e5,
                 "kl_share_pct": (gamma_kl_share[bi] * 1000.0).round() / 10.0,
@@ -2016,7 +2430,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let summary = serde_json::json!({
-        "engine": "tsuki-v08-drgrpo-svd64-kltrpo-gpu",
+        "engine": "tsuki-v10-frozenroute-drgrpo-svd64-kltrpo-gpu",
         "mode": if args.coda_only { "coda_only" } else { "full_48_logical_layers" },
         "out_overlay": args.out_overlay.to_string_lossy(),
         "overlay_size_mb": (size_mb * 100.0).round() / 100.0,
@@ -2031,6 +2445,18 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         "canary_anchors": canary_seqs.len(),
         "blocks": block_summary,
         "ab_bf16_vs_f32": ab_rows,
+        "routes": if frozen_routes { "upstream_pinned" } else { "live" },
+        "coda_kl_cap": args.coda_kl_cap,
+        "guard_reroll_floor_kl": (comb_floor * 1e6).round() / 1e6,
+        "guard_floor_forgiven_kl": (floor_credit as f64 * 1e6).round() / 1e6,
+        "audit_placebo_baked_live_kl": if audit_placebo_bake_live.is_finite() { serde_json::json!((audit_placebo_bake_live * 1e6).round() / 1e6) } else { Value::Null },
+        "route_ab": route_ab_rows,
+        "audit_live_kl": if audit_kl_live.is_finite() { serde_json::json!((audit_kl_live * 1e6).round() / 1e6) } else { Value::Null },
+        "audit_live_jitter_floor_kl": if audit_kl_floor.is_finite() { serde_json::json!((audit_kl_floor * 1e6).round() / 1e6) } else { Value::Null },
+        "audit_bf16_bake": match audit_bake {
+            Some((ok, surr, kl)) => serde_json::json!({"within_kl": ok, "surr": (surr as f64 * 1e6).round() / 1e6, "frozen_kl": (kl as f64 * 1e6).round() / 1e6}),
+            None => Value::Null,
+        },
         "best_tau": best_tau,
         "best_surr": (best_surr as f64 * 1e6).round() / 1e6,
         "canary_k3_kl": (best_kl as f64 * 1e6).round() / 1e6,
@@ -2046,7 +2472,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             serde_json::to_string_pretty(&summary)?,
         )?;
     }
-    println!("\n=== tsuki v0.3 Pure-GPU Summary ===");
+    println!("\n=== tsuki v1.0 Pure-GPU Summary ===");
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }

@@ -1,5 +1,6 @@
 mod chat_template;
 mod collect;
+mod compare;
 mod distiller;
 mod dream;
 mod http_client;
@@ -10,6 +11,7 @@ mod pullback;
 mod verifiers;
 
 use collect::{run_collect, run_eval, CollectArgs, EvalArgs};
+use compare::{run_compare, CompareArgs};
 use distiller::{run_distill, DistillArgs};
 use dream::{run_dream, DreamArgs};
 use probe_loop::{run_probe_loop, ProbeLoopArgs};
@@ -23,7 +25,8 @@ fn usage() {
            tsuki collect [OPTIONS]   Collect & RLVR-score G rollouts/task from SmallTide/OpenAI\n  \
            tsuki eval    [OPTIONS]   Deterministic temp=0 evaluation (+ Canary anchor export)\n  \
            tsuki dream   [OPTIONS]   Backprop-free RD-NS-ROLL + Fixed Method X -> overlay.safetensors\n  \
-           tsuki sleep   [OPTIONS]   Full overnight pipeline: distill -> collect -> dream\n\n\
+           tsuki sleep   [OPTIONS]   Full overnight pipeline: distill -> collect -> dream\n  \
+           tsuki compare --a A.jsonl --b B.jsonl   Paired bootstrap of two `collect` files (B - A)\n\n\
          Run `tsuki <subcommand> --help` for subcommand-specific options."
     );
 }
@@ -180,6 +183,12 @@ fn default_dream_args() -> DreamArgs {
         coda_only: false,
         ab_bf16_vs_f32: false,
         critic_diag: false,
+        kl_floor_diag: false,
+        routes: "auto".into(),
+        route_ab: false,
+        coda_kl_cap: 0.2,
+        kl_floor_credit: 0.0,
+        placebo_scale: 0.0,
         critic_kappa: 0.0,
         nvfp4_slots: None,
         mxfp8_slots: None,
@@ -188,10 +197,12 @@ fn default_dream_args() -> DreamArgs {
 
 fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = default_dream_args();
+    let mut spine_first = false;
     let mut i = 0;
     while i < raw.len() {
         let k = raw[i].as_str();
         match k {
+            "--spine-first" => spine_first = true,
             "-h" | "--help" => {
                 eprintln!(
                     "tsuki dream — Backprop-free RD-NS-ROLL + Fixed Method X -> SmallTide BF16 overlay\n\n\
@@ -204,6 +215,18 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --rank <N>              LoRA/Woodbury rank (default: 16)\n  \
                        --r0 <N>                Canary Null-Space rank (default: 64)\n  \
                        --max-can-kl <F>        Hard Canary k3-KL ceiling (default: 0.0007)\n  \
+                       --coda-only             Update only Coda L18..L23 (default: all 24 physical layers)\n  \
+                       --routes <MODE>         auto|frozen|live: replay the reference Top-8 expert sets in\n  \
+                                               probes + KL guard (auto = frozen unless --coda-only)\n  \
+                       --route-ab              Print the live-vs-frozen routing KL curve per deep block\n  \
+                       --coda-kl-cap <F>       Max fraction of the KL budget Coda may take in full-layer\n  \
+                                               mode; the rest is reserved upstream (default: 0.2, 1 = off)\n  \
+                       --spine-first           Two phases: upstream layers first, then a small Coda\n  \
+                                               re-fit on top using the --coda-kl-cap share of the budget\n  \
+                       --kl-floor-credit <F>   Fraction of the measured re-roll floor NOT charged to\n  \
+                                               --max-can-kl when upstream layers move (default: 0)\n  \
+                       --export-placebo <F>    Also write <out>.placebo.safetensors at F x the step\n  \
+                       --kl-floor-diag         Canary KL at exactly zero update, then exit\n  \
                        --entropy-alpha <F>     Soft fork weight `1 + alpha*H_t` (default: 0.5)\n  \
                        --max-seq-len <N>       Max tokens per trajectory (default: 2560)\n  \
                        --nvfp4-slots <N>       Override NVFP4 VRAM expert slots\n  \
@@ -223,6 +246,12 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--coda-only" => args.coda_only = true,
             "--ab-bf16-vs-f32" => args.ab_bf16_vs_f32 = true,
             "--critic-diag" => args.critic_diag = true,
+            "--kl-floor-diag" => args.kl_floor_diag = true,
+            "--routes" => args.routes = next_arg(raw, &mut i, k),
+            "--route-ab" => args.route_ab = true,
+            "--coda-kl-cap" => args.coda_kl_cap = next_arg(raw, &mut i, k).parse()?,
+            "--kl-floor-credit" => args.kl_floor_credit = next_arg(raw, &mut i, k).parse()?,
+            "--export-placebo" => args.placebo_scale = next_arg(raw, &mut i, k).parse()?,
             "--critic-kappa" => args.critic_kappa = next_arg(raw, &mut i, k).parse()?,
             "--max-can-kl" => args.max_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--entropy-alpha" => args.entropy_alpha = next_arg(raw, &mut i, k).parse()?,
@@ -233,7 +262,45 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         i += 1;
     }
-    run_dream(&args)
+    if !spine_first {
+        return run_dream(&args);
+    }
+    // Spine first, hands last: (A) update only the layers upstream of Coda with the bulk of the
+    // KL budget, then (B) re-linearize on top of that update and let Coda make a small final
+    // adjustment with the remaining `--coda-kl-cap` share. Coda never fits the base model's
+    // upstream outputs that phase A is about to change.
+    if args.coda_only || args.init_overlay.is_some() {
+        return Err("--spine-first cannot be combined with --coda-only or --init-overlay".into());
+    }
+    let hand_share = args.coda_kl_cap.clamp(0.0, 0.9);
+    let total_kl = args.max_can_kl;
+    let final_out = args.out_overlay.clone();
+    let spine_out = final_out.with_extension("spine.safetensors");
+    println!(
+        "[tsuki] --spine-first: phase A (upstream of Coda) KL <= {:.6}, then phase B (Coda) KL <= {:.6}",
+        total_kl * (1.0 - hand_share),
+        total_kl * hand_share
+    );
+    let mut a = default_dream_args();
+    std::mem::swap(&mut a, &mut args);
+    let mut phase_a = a;
+    phase_a.coda_kl_cap = 0.0;
+    phase_a.max_can_kl = total_kl * (1.0 - hand_share);
+    phase_a.out_overlay = spine_out.clone();
+    run_dream(&phase_a)?;
+    if hand_share <= 0.0 {
+        std::fs::copy(&spine_out, &final_out)?;
+        return Ok(());
+    }
+    let mut phase_b = phase_a;
+    phase_b.coda_only = true;
+    phase_b.coda_kl_cap = 1.0;
+    phase_b.route_ab = false;
+    phase_b.placebo_scale = 0.0;
+    phase_b.init_overlay = Some(spine_out);
+    phase_b.max_can_kl = total_kl * hand_share;
+    phase_b.out_overlay = final_out;
+    run_dream(&phase_b)
 }
 
 fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -339,6 +406,24 @@ fn main() {
             run_probe_loop(&a)
         }
         "sleep" => cmd_sleep(&raw[1..]),
+        "compare" => {
+            let mut a = CompareArgs { a_jsonl: PathBuf::new(), b_jsonl: PathBuf::new(), boot: 20000, seed: 20261209 };
+            let mut i = 1;
+            while i < raw.len() {
+                match raw[i].as_str() {
+                    "--a" => a.a_jsonl = PathBuf::from(next_arg(&raw, &mut i, "--a")),
+                    "--b" => a.b_jsonl = PathBuf::from(next_arg(&raw, &mut i, "--b")),
+                    "--boot" => a.boot = next_arg(&raw, &mut i, "--boot").parse().unwrap_or(20000).max(100),
+                    "--seed" => a.seed = next_arg(&raw, &mut i, "--seed").parse().unwrap_or(1),
+                    other => {
+                        eprintln!("Unknown compare flag '{other}'. Usage: tsuki compare --a A.jsonl --b B.jsonl [--boot N] [--seed S]");
+                        std::process::exit(1);
+                    }
+                }
+                i += 1;
+            }
+            run_compare(&a)
+        }
         other => {
             eprintln!("Unknown subcommand '{other}'.");
             usage();

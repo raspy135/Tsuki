@@ -378,8 +378,20 @@ pub fn compute_pullback_from_gpu_top64(
                         unembed.accum_scaled_row(&mut g_norm, v_idx, adv * e_l * sc_grad);
                     }
                     if !tgt_seen {
+                        // The sampled token fell outside the Top-64 support (a low-probability pick:
+                        // exactly the rows where the softcap derivative matters most). Recover its
+                        // softcapped logit from `logp = v_tgt - lse`, with `lse` taken from the top-1
+                        // entry (`lse = v_0 - ln p_0`), so this branch gets the same
+                        // `1 - (v/c)^2` factor as every in-support token.
                         let p = (lp_sl[i] as f64).exp() as f32;
-                        unembed.accum_scaled_row(&mut g_norm, tgt, adv * (1.0 - p));
+                        let sc_grad = if softcap > 0.0 && ti_sl[i * 64] != u32::MAX && tp_sl[i * 64] > 0.0 {
+                            let lse = tl_sl[i * 64] as f64 - (tp_sl[i * 64] as f64).ln();
+                            let r = ((lp_sl[i] as f64 + lse) as f32) / softcap;
+                            (1.0 - r * r).max(0.0)
+                        } else {
+                            1.0
+                        };
+                        unembed.accum_scaled_row(&mut g_norm, tgt, adv * (1.0 - p) * sc_grad);
                     }
                     for d in 0..h {
                         g_norm[d] *= final_norm_w[d];
