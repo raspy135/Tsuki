@@ -202,8 +202,9 @@ pub fn load_overlay_safetensors(
     Ok(out)
 }
 
-/// Hard cumulative LoRA rank cap across multi-night stacking (`rank <= 64` => <= ~32 MB forever!).
-pub const MAX_STACKED_RANK: usize = 64;
+/// Default cumulative LoRA rank cap across multi-night stacking (`rank <= 64` => `<= ~32 MB`).
+/// Configurable via `--max-stacked-rank <N>` (`0` = uncapped).
+pub const DEFAULT_MAX_STACKED_RANK: usize = 64;
 
 /// Exact Eckart-Young rank compression of `B @ A` (`B: [out_f, r_tot]`, `A: [r_tot, in_f]`) down to `max_rank`:
 ///   1. Reduced QR of `A^T [in_f, r_tot] = Q [in_f, k] @ R_A [k, r_tot]`
@@ -254,12 +255,14 @@ fn compress_lora_rank(
 
 /// Stacks a previous night's `(A_prev, B_prev)` with a new night's `(A_new, sc_new * B_new)`
 /// into one cumulative LoRA adapter, applying exact Eckart-Young SVD compression whenever
-/// `rank_prev + rank_new > MAX_STACKED_RANK` so file size & load time stay bounded forever!
+/// `rank_prev + rank_new > max_stacked_rank` (`0` = uncapped).
 pub fn stack_with_prev_overlay(
     prev: &HashMap<String, (usize, usize, usize, Vec<f32>, Vec<f32>)>,
     adapters: &[LowRankAdapter],
     scales: &[f32],
+    max_stacked_rank: usize,
 ) -> (Vec<LowRankAdapter>, Vec<f32>) {
+    let rank_cap = if max_stacked_rank == 0 { usize::MAX } else { max_stacked_rank };
     let mut out_adapters = Vec::new();
     let mut out_scales = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -269,7 +272,7 @@ pub fn stack_with_prev_overlay(
         let has_new = sc.abs() >= 1e-4;
         if let Some((rp, in_p, out_p, a_p, b_p)) = prev.get(&ad.key) {
             if !has_new {
-                let (a_c, b_c, r_c) = compress_lora_rank(a_p, b_p, *in_p, *out_p, *rp, MAX_STACKED_RANK);
+                let (a_c, b_c, r_c) = compress_lora_rank(a_p, b_p, *in_p, *out_p, *rp, rank_cap);
                 out_adapters.push(LowRankAdapter {
                     key: ad.key.clone(),
                     layer_idx: ad.layer_idx,
@@ -296,7 +299,7 @@ pub fn stack_with_prev_overlay(
                     }
                 }
                 let (a_c, b_c, r_c) =
-                    compress_lora_rank(&a_cat, &b_cat, ad.in_f, ad.out_f, r_tot, MAX_STACKED_RANK);
+                    compress_lora_rank(&a_cat, &b_cat, ad.in_f, ad.out_f, r_tot, rank_cap);
                 out_adapters.push(LowRankAdapter {
                     key: ad.key.clone(),
                     layer_idx: ad.layer_idx,

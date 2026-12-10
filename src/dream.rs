@@ -57,6 +57,8 @@ pub struct DreamArgs {
     pub out_overlay: PathBuf,
     pub init_overlay: Option<PathBuf>,
     pub rank: usize,
+    /// Cumulative rank cap when stacking across nights (`64` => `<= ~32 MB`, `0` = uncapped).
+    pub max_stacked_rank: usize,
     pub r0: usize,
     pub r0_loop: usize,
     pub max_can_kl: f32,
@@ -3382,7 +3384,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         .map(|ad| *layer_scale.get(&ad.layer_idx).unwrap_or(&0.0))
         .collect();
     let (active_adapters, active_scales) = if let Some(ref prev_map) = prev_overlay_map {
-        stack_with_prev_overlay(prev_map, &adapters, &raw_scales)
+        stack_with_prev_overlay(prev_map, &adapters, &raw_scales, args.max_stacked_rank)
     } else {
         let mut aa = Vec::new();
         let mut as_ = Vec::new();

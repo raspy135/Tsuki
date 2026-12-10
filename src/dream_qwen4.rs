@@ -2285,7 +2285,7 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         if q4_only.is_empty() {
             (nz_adapters, nz_scales)
         } else {
-            stack_with_prev_overlay(&q4_only, &nz_adapters, &nz_scales)
+            stack_with_prev_overlay(&q4_only, &nz_adapters, &nz_scales, args.max_stacked_rank)
         }
     } else {
         (nz_adapters, nz_scales)

@@ -21,7 +21,7 @@
 | **Compute Scaling** | $O(T^2)$ attention backprop × multi-epoch | **$O(1)$ per-token Method-B VJP · 1-pass closed-form** |
 | **Runtime Stack** | Python + PyTorch + CUDA venv | **Single native Rust binary (zero Python)** |
 | **Serving Overhead** | Runtime LoRA adapter matmul cost | **`0%` (direct BF16/FP8 merge at startup)** |
-| **Long-Term Overlay Size** | Grows per adapter / checkpoint | **`≤ 32 MB` forever** (Rank-64 SVD + 14-gen rollback) |
+| **Long-Term Overlay Size** | Grows per adapter / checkpoint | **`≤ 32 MB` default** (configurable via `--max-stacked-rank`, e.g. `64` / `128` / `256` / `0`=uncapped + 14-gen rollback) |
 
 ---
 
@@ -34,7 +34,7 @@
   - `169K` ctx / `123K` resp (`119` RLVR seqs — 32× more resp tokens): **`+256.0 MiB`** extra VRAM
   - `500K` ctx / `372K` resp (`323` RLVR seqs — 97× more resp tokens): **`+272.0 MiB`** extra VRAM
   - Stage 2B Method-B throughput: **`368–399 resp tok/s`** across all 40 layers
-  - Overlay size: **`6.65 MiB`** (Night 1) → **`13.29 MiB`** (Night 2 stacked via `--init-overlay`, capped at `≤ 32 MB` forever via Rank-64 Eckart-Young SVD), merged in `~5.6s` at startup with **0% serving slowdown**
+  - Overlay size: **`6.65 MiB`** (Night 1) → **`13.29 MiB`** (Night 2 stacked via `--init-overlay`; defaults to `≤ 32 MB` via `--max-stacked-rank 64`, configurable up to `128`/`256`/`0`=uncapped), merged in `~5.6s` at startup with **0% serving slowdown**
   - Natural depth allocation (zero artificial caps): **97.7%** of KL budget placed in mid/deep spine (`L15–L34`) on waking-log OPSD; peak SNR in `B5_L25-29` (`Night 1`) and `B6_L30-34` (`Night 2`) on RLVR.
 
 - **Held-Out Unseen Quality (`scale100_test`, 48 Unseen Tasks × `G=8` = 384 Completions Each, Paired Task Bootstrap)**:

@@ -225,6 +225,7 @@ fn default_dream_args() -> DreamArgs {
         out_overlay: PathBuf::from(r"C:\Users\raspb\git\tsuki\overlays\tsuki_rust_full48_night1\overlay.safetensors"),
         init_overlay: None,
         rank: 16,
+        max_stacked_rank: 64,
         r0: 64,
         r0_loop: 128,
         max_can_kl: 0.0007,
@@ -273,7 +274,8 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --base-eval <JSON>      Base eval JSON (for held-out-clean Canary anchors)\n  \
                        --tasks <JSONL>         Task definitions JSONL matching base-eval\n  \
                        --out-overlay, --out <PATH>  Output SmallTide overlay.safetensors\n  \
-                       --rank <N>              LoRA/Woodbury rank (default: 16)\n  \
+                       --rank <N>              LoRA/Woodbury rank per night (default: 16)\n  \
+                       --max-stacked-rank <N>  Cumulative rank cap across nights via SVD (default: 64 = <=32MB, 0=uncapped)\n  \
                        --r0 <N>                Canary Null-Space rank (default: 64)\n  \
                        --max-can-kl <F>        Hard Canary k3-KL ceiling (default: 0.0007)\n  \
                        --coda-only             Update only Coda L18..L23 (default: all 24 physical layers)\n  \
@@ -313,6 +315,7 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--out-overlay" | "--out" => args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k)),
             "--init-overlay" => args.init_overlay = Some(PathBuf::from(next_arg(raw, &mut i, k))),
             "--rank" => args.rank = next_arg(raw, &mut i, k).parse()?,
+            "--max-stacked-rank" => args.max_stacked_rank = next_arg(raw, &mut i, k).parse()?,
             "--r0" => args.r0 = next_arg(raw, &mut i, k).parse()?,
             "--r0-loop" => args.r0_loop = next_arg(raw, &mut i, k).parse()?,
             "--coda-only" => args.coda_only = true,
@@ -460,6 +463,7 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--log-dir" => distill_args.waking_log_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--max-dreams" => distill_args.max_tasks = next_arg(raw, &mut i, k).parse()?,
             "--max-can-kl" => dream_args.max_can_kl = next_arg(raw, &mut i, k).parse()?,
+            "--max-stacked-rank" => dream_args.max_stacked_rank = next_arg(raw, &mut i, k).parse()?,
             "--seed-tasks" => seed_tasks.push(PathBuf::from(next_arg(raw, &mut i, k))),
             "--opsd" => opsd_mode = true,
             "--hybrid" => {
