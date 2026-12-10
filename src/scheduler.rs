@@ -75,6 +75,17 @@ pub struct ScheduleInstallArgs {
 
 impl Default for ScheduleInstallArgs {
     fn default() -> Self {
+        let default_model = {
+            let rel = PathBuf::from("../smalltide/models/Qwen4-35B-A3B-NVFP4");
+            if rel.exists() {
+                rel
+            } else if let Ok(home) = std::env::var("HOME") {
+                let h = PathBuf::from(home).join("models/Qwen4-35B-A3B-NVFP4");
+                if h.exists() { h } else { rel }
+            } else {
+                rel
+            }
+        };
         Self {
             task_name: "TsukiNightlyDream".into(),
             time_hhmm: "02:30".into(),
@@ -82,15 +93,20 @@ impl Default for ScheduleInstallArgs {
             opsd: true,
             base_url: "http://127.0.0.1:8001".into(),
             model: "qwen4-35b-a3b".into(),
-            model_dir: PathBuf::from(r"c:\Users\raspb\git\smalltide\models\Qwen4-35B-A3B-NVFP4"),
+            model_dir: default_model,
             print_only: false,
         }
     }
 }
 
 pub fn install_windows_schedule(args: &ScheduleInstallArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let exe: PathBuf = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Users\raspb\git\tsuki\target\release\tsuki.exe"));
+    let exe: PathBuf = std::env::current_exe().unwrap_or_else(|_| {
+        PathBuf::from(if cfg!(windows) {
+            "target/release/tsuki.exe"
+        } else {
+            "target/release/tsuki"
+        })
+    });
     let mode_flag = if args.opsd { "--opsd" } else { "" };
     let tr = format!(
         "\"{}\" sleep {} --base-url {} --model {} --model-dir \"{}\" --idle-mins {} --auto-promote --consolidate-skills",
@@ -105,44 +121,128 @@ pub fn install_windows_schedule(args: &ScheduleInstallArgs) -> Result<(), Box<dy
     println!("[tsuki-schedule] Daily Start Time    : {}", args.time_hhmm);
     println!("[tsuki-schedule] Command             : {tr}");
 
-    if args.print_only {
-        println!(
-            "\nRun this command in PowerShell to register:\n  schtasks /Create /F /SC DAILY /TN \"{}\" /ST {} /TR '{}'",
-            args.task_name, args.time_hhmm, tr
-        );
+    #[cfg(windows)]
+    {
+        if args.print_only {
+            println!(
+                "\nRun this command in PowerShell to register:\n  schtasks /Create /F /SC DAILY /TN \"{}\" /ST {} /TR '{}'",
+                args.task_name, args.time_hhmm, tr
+            );
+            return Ok(());
+        }
+
+        let status = Command::new("schtasks")
+            .args([
+                "/Create",
+                "/F",
+                "/SC",
+                "DAILY",
+                "/TN",
+                &args.task_name,
+                "/ST",
+                &args.time_hhmm,
+                "/TR",
+                &tr,
+            ])
+            .status()?;
+        if !status.success() {
+            return Err(format!("schtasks /Create failed with status {status}").into());
+        }
+        println!("[tsuki-schedule] Installed Windows Scheduled Task '{}'.", args.task_name);
         return Ok(());
     }
 
-    let status = Command::new("schtasks")
-        .args([
-            "/Create",
-            "/F",
-            "/SC",
-            "DAILY",
-            "/TN",
-            &args.task_name,
-            "/ST",
-            &args.time_hhmm,
-            "/TR",
-            &tr,
-        ])
-        .status()?;
-    if !status.success() {
-        return Err(format!("schtasks /Create failed with status {status}").into());
+    #[cfg(unix)]
+    {
+        let mut parts = args.time_hhmm.split(':');
+        let hh: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(2);
+        let mm: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(30);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let tag = format!("# TSUKI_NIGHTLY_DREAM:{}", args.task_name);
+        let cron_line = format!(
+            "{mm} {hh} * * * cd \"{}\" && {tr} >> \"{}\"/reports/cron_dream.log 2>&1 {tag}",
+            cwd.display(),
+            cwd.display()
+        );
+        if args.print_only {
+            println!("\nAdd this line to your crontab (`crontab -e`):\n  {cron_line}");
+            return Ok(());
+        }
+        let existing = Command::new("crontab")
+            .arg("-l")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|l| !l.contains(&tag))
+            .map(|l| l.to_string())
+            .collect();
+        lines.push(cron_line);
+        let new_cron = format!("{}\n", lines.join("\n"));
+        let mut child = Command::new("crontab")
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(new_cron.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(format!("crontab install failed with status {status}").into());
+        }
+        println!("[tsuki-schedule] Installed Linux/Unix cron job '{}'.", args.task_name);
+        Ok(())
     }
-    println!("[tsuki-schedule] Installed Windows Scheduled Task '{}'.", args.task_name);
-    Ok(())
 }
 
 pub fn uninstall_windows_schedule(task_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let status = Command::new("schtasks")
-        .args(["/Delete", "/F", "/TN", task_name])
-        .status()?;
-    if !status.success() {
-        return Err(format!("schtasks /Delete failed with status {status}").into());
+    #[cfg(windows)]
+    {
+        let status = Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", task_name])
+            .status()?;
+        if !status.success() {
+            return Err(format!("schtasks /Delete failed with status {status}").into());
+        }
+        println!("[tsuki-schedule] Removed Windows Scheduled Task '{task_name}'.");
+        return Ok(());
     }
-    println!("[tsuki-schedule] Removed Windows Scheduled Task '{task_name}'.");
-    Ok(())
+
+    #[cfg(unix)]
+    {
+        let tag = format!("# TSUKI_NIGHTLY_DREAM:{task_name}");
+        let existing = Command::new("crontab")
+            .arg("-l")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let filtered: Vec<&str> = existing.lines().filter(|l| !l.contains(&tag)).collect();
+        let new_cron = if filtered.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", filtered.join("\n"))
+        };
+        let mut child = Command::new("crontab")
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(new_cron.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(format!("crontab uninstall failed with status {status}").into());
+        }
+        println!("[tsuki-schedule] Removed Linux/Unix cron job '{task_name}'.");
+        Ok(())
+    }
 }
 
 /// Calls SmallTide's `POST /v1/overlay/reload` endpoint to hot-swap the active BF16/FP8 overlay

@@ -214,15 +214,15 @@ fn cmd_eval(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn default_dream_args() -> DreamArgs {
     DreamArgs {
-        model_dir: PathBuf::from(r"c:\Users\raspb\git\smalltide\models\Inkling-2-Mini-Unbound-noloop-v2-cand"),
-        rollouts_jsonl: PathBuf::from(r"c:\Users\raspb\git\smalltide\experiments\ns_roll\night1_rollouts_g8.jsonl"),
+        model_dir: PathBuf::from("../smalltide/models/Inkling-2-Mini-Unbound-noloop-v2-cand"),
+        rollouts_jsonl: PathBuf::from("../smalltide/experiments/ns_roll/night1_rollouts_g8.jsonl"),
         opsd_tasks_jsonl: None,
         replay_opsd_jsonl: None,
         hybrid_rlvr: false,
         opsd_weight: 1.0,
-        base_eval_json: PathBuf::from(r"c:\Users\raspb\git\smalltide\experiments\ns_roll\base_inkling_eval.json"),
-        night1_tasks_jsonl: PathBuf::from(r"C:\Users\raspb\git\tsuki\tasks\night1_hard_coding_tool.jsonl"),
-        out_overlay: PathBuf::from(r"C:\Users\raspb\git\tsuki\overlays\tsuki_rust_full48_night1\overlay.safetensors"),
+        base_eval_json: PathBuf::from("../smalltide/experiments/ns_roll/base_inkling_eval.json"),
+        night1_tasks_jsonl: PathBuf::from("tasks/night1_hard_coding_tool.jsonl"),
+        out_overlay: PathBuf::from("overlays/tsuki_rust_full48_night1/overlay.safetensors"),
         init_overlay: None,
         rank: 16,
         max_stacked_rank: 128,
@@ -397,18 +397,26 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut collect_args = CollectArgs::default();
     let mut dream_args = default_dream_args();
     // Flagship default for nightly `tsuki sleep`: Qwen4-35B-A3B-NVFP4 (auto-detects Inkling-2-Mini if --model-dir overrides!)
-    let qwen4_default = PathBuf::from(r"c:\Users\raspb\git\smalltide\models\Qwen4-35B-A3B-NVFP4");
+    let qwen4_default = {
+        let cand = PathBuf::from("../smalltide/models/Qwen4-35B-A3B-NVFP4");
+        if cand.exists() {
+            cand
+        } else if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home).join("models/Qwen4-35B-A3B-NVFP4");
+            if h.exists() { h } else { cand }
+        } else {
+            cand
+        }
+    };
     if qwen4_default.exists() {
         dream_args.model_dir = qwen4_default;
-        dream_args.out_overlay = PathBuf::from(r"C:\Users\raspb\git\tsuki\overlays\qwen4_nightly\overlay.safetensors");
+        dream_args.out_overlay = PathBuf::from("overlays/qwen4_nightly/overlay.safetensors");
         dream_args.relay_chunk = 64;
         dream_args.max_can_kl = 0.0015;
         distill_args.self_distill_cfg.model = "qwen4-35b-a3b".into();
         collect_args.model = "qwen4-35b-a3b".into();
     }
-    let mut seed_tasks: Vec<PathBuf> = vec![PathBuf::from(
-        r"C:\Users\raspb\git\tsuki\tasks\night1_hard_coding_tool.jsonl",
-    )];
+    let mut seed_tasks: Vec<PathBuf> = vec![PathBuf::from("tasks/night1_hard_coding_tool.jsonl")];
     let mut use_distill = true;
     distill_args.self_distill = true;
     let mut opsd_mode = false;
@@ -418,7 +426,7 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut reload_server = true;
     let mut idle_mins = 0.0f64;
     let mut dry_run = false;
-    let replay_path = PathBuf::from(r"C:\Users\raspb\git\tsuki\data\replay_opsd.jsonl");
+    let replay_path = PathBuf::from("data/replay_opsd.jsonl");
 
     let mut i = 0;
     while i < raw.len() {

@@ -57,18 +57,10 @@ pub struct ProbeLoopArgs {
 impl Default for ProbeLoopArgs {
     fn default() -> Self {
         Self {
-            model_dir: PathBuf::from(
-                r"c:\Users\raspb\git\smalltide\models\Inkling-2-Mini-Unbound-noloop-v2-cand",
-            ),
-            rollouts_jsonl: PathBuf::from(
-                r"c:\Users\raspb\git\smalltide\experiments\ns_roll\night1_rollouts_g8.jsonl",
-            ),
-            base_eval_json: PathBuf::from(
-                r"c:\Users\raspb\git\smalltide\experiments\ns_roll\base_inkling_eval.json",
-            ),
-            night1_tasks_jsonl: PathBuf::from(
-                r"C:\Users\raspb\git\tsuki\tasks\night1_hard_coding_tool.jsonl",
-            ),
+            model_dir: PathBuf::from("../smalltide/models/Inkling-2-Mini-Unbound-noloop-v2-cand"),
+            rollouts_jsonl: PathBuf::from("../smalltide/experiments/ns_roll/night1_rollouts_g8.jsonl"),
+            base_eval_json: PathBuf::from("../smalltide/experiments/ns_roll/base_inkling_eval.json"),
+            night1_tasks_jsonl: PathBuf::from("tasks/night1_hard_coding_tool.jsonl"),
             probe_layers: vec![6, 9, 12, 15, 17],
             eps: 0.03,
             no_router: false,

@@ -96,13 +96,13 @@ Measured apples-to-apples on **Inkling-2-Mini 30B (All 48 Logical Layers)** usin
 
 ---
 
-## Quick Install for SmallTide Users (Windows)
+## Quick Install for SmallTide Users (Windows & Linux / DGX Spark)
 
 ### Prerequisite — Clone Side-by-Side
 
 Tsuki links directly against SmallTide's native Rust/CUDA engine crates (`../smalltide`):
 
-```powershell
+```bash
 git clone https://github.com/raspy135/SmallTide.git smalltide
 git clone https://github.com/raspy135/Tsuki.git tsuki
 cd tsuki
@@ -110,24 +110,36 @@ cd tsuki
 
 ### Step 1 — Run the One-Command Installer
 
-From your `tsuki` folder (PowerShell):
-
+**Windows (PowerShell):**
 ```powershell
 .\install.ps1
 ```
 
-What `install.ps1` does automatically:
-1. Detects your NVIDIA GPU compute capability (`sm_XX`) and builds `target\release\tsuki.exe` (pure Rust, zero Python).
-2. Updates `smalltide-cli.exe` (if not currently running) with `SMALLTIDE_OVERLAY` & `--overlay` support.
+**Linux x86_64 & ARM64 / NVIDIA DGX Spark (`sm_121`):**
+```bash
+chmod +x install.sh && ./install.sh
+```
+*(Live-verified on NVIDIA DGX Spark GB10 `aarch64` Linux: builds in ~57s and runs full-40L Qwen4-35B-A3B Method-B Stage 2B at `249 resp tok/s`, completing a full 20K-token dream in 5.5 minutes.)*
+
+What `install.ps1` / `install.sh` does automatically:
+1. Detects your NVIDIA GPU compute capability (`sm_XX`) and builds `target/release/tsuki` (`tsuki.exe` on Windows) — pure Rust, zero Python.
+2. Updates `smalltide-cli` (Windows, if not running) with `SMALLTIDE_OVERLAY` & `--overlay` support.
 3. Initializes `overlays/`, `skills/`, `reports/`, and `data/waking_logs/`.
-4. Wires `SMALLTIDE_OVERLAY=<tsuki>\overlays\current\overlay.safetensors` into your SmallTide `.env.qwen4*` preset (creating a `.bak` backup first). If no dream has run yet, SmallTide gracefully starts with base weights.
-5. Registers the Windows Task Scheduler nightly job (`TsukiNightlyDream`, default `00:00` daily, skips if waking logs had activity within 20 minutes).
+4. Wires `SMALLTIDE_OVERLAY=<tsuki>/overlays/current/overlay.safetensors` into your SmallTide `.env.qwen4*` preset (creating a `.bak` backup first). If no dream has run yet, SmallTide gracefully starts with base weights.
+5. Registers the nightly job (Windows Task Scheduler `TsukiNightlyDream` or Linux user `crontab`, default `00:00` daily, skips if waking logs had activity within 20 minutes).
 
 Optional flags:
 ```powershell
+# Windows
 .\install.ps1 -SmallTideDir C:\path\to\smalltide -DreamTime 02:30 -IdleMins 20
 .\install.ps1 -NoSchedule      # Skip Task Scheduler registration
 .\install.ps1 -NoEnvPatch      # Don't touch SmallTide .env files
+```
+```bash
+# Linux / DGX Spark
+./install.sh --smalltide-dir ../smalltide --dream-time 02:30 --idle-mins 20
+./install.sh --no-schedule     # Skip crontab registration
+./install.sh --no-env-patch    # Don't touch SmallTide .env files
 ```
 
 ### Step 2 — Start SmallTide with Automatic Overlay Loading

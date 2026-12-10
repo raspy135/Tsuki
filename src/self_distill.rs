@@ -38,7 +38,7 @@ impl Default for SelfDistillConfig {
             base_url: "http://127.0.0.1:8001".into(),
             model: "inkling-2-mini".into(),
             api_key: None,
-            skills_dir: std::path::PathBuf::from(r"C:\Users\raspb\git\tsuki\skills"),
+            skills_dir: std::path::PathBuf::from("skills"),
             concurrency: 2,
             timeout_secs: 120,
             drop_low_value: true,

@@ -55,9 +55,9 @@ pub struct GateConfig {
 impl Default for GateConfig {
     fn default() -> Self {
         Self {
-            overlays_root: PathBuf::from(r"C:\Users\raspb\git\tsuki\overlays"),
-            reports_dir: PathBuf::from(r"C:\Users\raspb\git\tsuki\reports"),
-            skills_dir: PathBuf::from(r"C:\Users\raspb\git\tsuki\skills"),
+            overlays_root: PathBuf::from("overlays"),
+            reports_dir: PathBuf::from("reports"),
+            skills_dir: PathBuf::from("skills"),
             max_regression: 0.005,
             max_keep_versions: 14,
             force: false,

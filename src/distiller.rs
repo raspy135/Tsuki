@@ -44,8 +44,8 @@ pub struct DistillArgs {
 impl Default for DistillArgs {
     fn default() -> Self {
         Self {
-            waking_log_dir: PathBuf::from(r"C:\Users\raspb\git\tsuki\data\waking_logs"),
-            out_jsonl: PathBuf::from(r"C:\Users\raspb\git\tsuki\tasks\distilled_waking.jsonl"),
+            waking_log_dir: PathBuf::from("data/waking_logs"),
+            out_jsonl: PathBuf::from("tasks/distilled_waking.jsonl"),
             users: Vec::new(),
             max_tasks: 24,
             max_chars: 4000,
