@@ -51,11 +51,13 @@ Measured apples-to-apples on **Inkling-2-Mini 30B (All 48 Logical Layers)** usin
 
 | Metric | PyTorch LoRA Dr. GRPO (4 epochs, grad ckpt) | **Tsuki Pure-Rust Method-B (1 pass)** | Advantage |
 | :--- | :---: | :---: | :---: |
-| **Extra Training VRAM** | `+12.84 GiB` (`41.61 GiB` peak) | **`+0.60 GiB`** (`+610 MiB`, `18.48 GiB` peak) | **`21.6×` less extra VRAM** |
+| **Extra Training VRAM** | `+12.84 GiB` (`41.61 GiB` peak) | **`+0.60 GiB`** (`+610 MiB`, `18.48 GiB` peak\*) | **`21.6×` less extra VRAM** |
 | **Training Wall Time** | `6,758 s` (`112.6 min` · `1,580 s/epoch`) | **`285.3 s`** (`4.8 min`) | **`23.7×` faster** |
 | **Overlay Size** | `17.16 MB` (`126` LoRA targets) | **`6.57 MB`** (`40` LoRA targets) | **`2.6×` smaller** |
 | **In-Distribution (`night1`, 144)** | `56.94% → 63.19%` (`+6.25 pts`) | `56.94% → 61.81%` (`+4.86 pts`) | Matched within `1.4 pts` |
 | **Held-Out Unseen (`test32`, 256)** | `57.81% → 55.47%` (`-2.34 pts`, overfit) | **`57.81% → 58.59%`** (`+0.78 pts`) | **`+3.12 pts` better unseen generalization** |
+
+*\*`18.48 GiB` peak reflects 100% VRAM-resident MoE experts when running on a 96 GB GPU (`17.88 GiB` full-resident base + `+0.60 GiB` Tsuki). On 16 GB GPUs, SmallTide's TideLM pager automatically streams cold experts from RAM/NVMe to fit available VRAM — fixed non-paged memory is only `~4.8 GiB` dense + `+0.24 GiB` Tsuki on Qwen4-35B-A3B (`~2.2 GiB` dense + `+0.60 GiB` Tsuki on Inkling-2-Mini).*
 
 *Note on Qwen4-35B-A3B PyTorch GRPO: BF16 dequantized weights alone require `~70 GB` VRAM before activations/gradients/optimizer states (cannot fit alongside a live server even on a 96 GB GPU, and OOMs 24–48 GB cards), and no official HuggingFace `modeling_qwen4.py` exists yet — highlighting why native SmallTide × Tsuki (`+0.27 GB` extra VRAM, pure Rust) unlocks continual RL on consumer and workstation GPUs.*
 
