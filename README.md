@@ -23,14 +23,14 @@
 
 ---
 
-## Measured Results (Verified, Zero Hype)
+## Benchmarks
 
 ### 1. Qwen4-35B-A3B-NVFP4 — Full-40L Multi-Night Continual RL (80 Dense Targets, Zero Coda Bias)
 
-- **System & Memory ($O(1)$ Verified Across 97× More Response Tokens Alongside Live `:8001` Server on RTX PRO 6000)**:
+- **Memory & Throughput (RTX PRO 6000 96 GB, running alongside live `:8001` server)**:
   - `30K` ctx / `3.8K` resp (`12` waking-log OPSD episodes): **`+242.0 MiB`** extra VRAM
-  - `169K` ctx / `123K` resp (`119` RLVR seqs — **32×** more resp tokens): **`+256.0 MiB`** extra VRAM
-  - `500K` ctx / `372K` resp (`323` RLVR seqs — **97×** more resp tokens): **`+272.0 MiB`** extra VRAM (flat $O(1)$!)
+  - `169K` ctx / `123K` resp (`119` RLVR seqs — 32× more resp tokens): **`+256.0 MiB`** extra VRAM
+  - `500K` ctx / `372K` resp (`323` RLVR seqs — 97× more resp tokens): **`+272.0 MiB`** extra VRAM
   - Stage 2B Method-B throughput: **`368–399 resp tok/s`** across all 40 layers
   - Overlay size: **`6.65 MiB`** (Night 1) → **`13.29 MiB`** (Night 2 stacked via `--init-overlay`, capped at `≤ 32 MB` forever via Rank-64 Eckart-Young SVD), merged in `~5.6s` at startup with **0% serving slowdown**
   - Natural depth allocation (zero artificial caps): **97.7%** of KL budget placed in mid/deep spine (`L15–L34`) on waking-log OPSD; peak SNR in `B5_L25-29` (`Night 1`) and `B6_L30-34` (`Night 2`) on RLVR.
