@@ -231,7 +231,19 @@ Or copy it to `overlays\current\overlay.safetensors` to use `--overlay auto`.
    - **Stage 2B**: Exact per-layer Token-Local VJP (cuts $O(T^2)$ attention backward; keeps exact Shared Expert + NVFP4 Top-8 MoE + Hyper-Connection VJP) + closed-form Woodbury solve + Eckart-Young SVD rank compression.
    - **Stage 3 & 4**: Symmetric 8-block Equal-KL Method X QP + Hard Canary KL Ray Line Search + Live-Route MoE Audit.
 3. **Versioned Overlay Store & Eval Gate (`store.rs`, `overlay.rs`)**:
-   - Automatic KL / regression gating, Rank-64 Eckart-Young SVD stacking cap (`≤ 32 MB` forever), 14-generation auto-rotation, Markdown morning reports (`reports/<version>.md`), and instant atomic `tsuki rollback`.
+   - Automatic KL / regression gating, configurable Eckart-Young SVD stacking cap (`--max-stacked-rank 64` default `≤ 32 MB`, or `128`/`256`/`0`=uncapped), 14-generation auto-rotation, Markdown morning reports (`reports/<version>.md`), and instant atomic `tsuki rollback`.
+
+### Why Extra VRAM Is $O(1)$ in Dataset Token Count $N$
+
+Standard backprop RL / LoRA GRPO stores per-layer forward activations across sequence length $T$ (and optimizer states $2 \times$ trainable parameters) across multiple epochs. Tsuki avoids both:
+
+1. **Chunk-local streaming ($O(C)$ activation scratch, $C = 256$)**: Each trajectory is processed in fixed chunks of $C = 256$ tokens. Because Method-B cuts cross-token attention backward ($O(T^2)$), each chunk's per-layer VJP (`L39 → L0`) runs immediately and reuses the same GPU scratch buffers before the next chunk begins.
+2. **Fixed-size sufficient statistics ($O(1)$ in $N$)**: Across all $N$ dataset tokens and all sequences, Tsuki accumulates only fixed-shape matrices per target $(d_{\text{out}}, d_{\text{in}})$ in the Canary null-space basis $Q \in \mathbb{R}^{d_{\text{in}} \times k}$ ($k = 64$):
+   $$G = \sum_{t=1}^{N} w_t\, x_t^{(Q)} {x_t^{(Q)}}^\top \in \mathbb{R}^{k \times k}, \qquad R = \sum_{t=1}^{N} a_t w_t\, \delta y_t\, {x_t^{(Q)}}^\top \in \mathbb{R}^{d_{\text{out}} \times k}$$
+   Neither $G$ nor $R$ grows with dataset size $N$, and solving $(G + \lambda I) C^\top = R^\top$ requires no Adam momentum/variance buffers.
+3. **Total extra Dream VRAM** is therefore strictly independent of dataset token count $N$:
+   $$\text{VRAM}_{\text{extra}} = \underbrace{\sum_{\ell, m} \left(k^2 + d_{\text{out}} k + d_{\text{in}} k\right) \cdot 4\text{ B}}_{\text{fixed stats } (G, R, Q) \approx 54\text{ MiB on Qwen4 80 targets}} + \underbrace{\mathcal{O}(C \cdot d_{\text{model}})}_{\text{reusable chunk VJP scratch } \approx 188\text{ MiB}}$$
+   *(The small `+242 MiB → +272 MiB` step between our `30K` and `500K` runs came solely from raising `--max-seq-len` from `2560` to `3584` for the single longest sequence's KV/sketch slice, not from the `16×–97×` increase in total tokens $N$.)*
 
 ---
 
