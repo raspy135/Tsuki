@@ -225,7 +225,7 @@ fn default_dream_args() -> DreamArgs {
         out_overlay: PathBuf::from(r"C:\Users\raspb\git\tsuki\overlays\tsuki_rust_full48_night1\overlay.safetensors"),
         init_overlay: None,
         rank: 16,
-        max_stacked_rank: 64,
+        max_stacked_rank: 128,
         r0: 64,
         r0_loop: 128,
         max_can_kl: 0.0007,
@@ -275,7 +275,7 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --tasks <JSONL>         Task definitions JSONL matching base-eval\n  \
                        --out-overlay, --out <PATH>  Output SmallTide overlay.safetensors\n  \
                        --rank <N>              LoRA/Woodbury rank per night (default: 16)\n  \
-                       --max-stacked-rank <N>  Cumulative rank cap across nights via SVD (default: 64 = <=32MB, 0=uncapped)\n  \
+                       --max-stacked-rank <N>  Cumulative rank cap across nights via SVD (default: 128 = <=64MB, 0=uncapped)\n  \
                        --r0 <N>                Canary Null-Space rank (default: 64)\n  \
                        --max-can-kl <F>        Hard Canary k3-KL ceiling (default: 0.0007)\n  \
                        --coda-only             Update only Coda L18..L23 (default: all 24 physical layers)\n  \

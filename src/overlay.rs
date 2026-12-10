@@ -202,9 +202,9 @@ pub fn load_overlay_safetensors(
     Ok(out)
 }
 
-/// Default cumulative LoRA rank cap across multi-night stacking (`rank <= 64` => `<= ~32 MB`).
+/// Default cumulative LoRA rank cap across multi-night stacking (`rank <= 128` => `<= ~64 MB`).
 /// Configurable via `--max-stacked-rank <N>` (`0` = uncapped).
-pub const DEFAULT_MAX_STACKED_RANK: usize = 64;
+pub const DEFAULT_MAX_STACKED_RANK: usize = 128;
 
 /// Exact Eckart-Young rank compression of `B @ A` (`B: [out_f, r_tot]`, `A: [r_tot, in_f]`) down to `max_rank`:
 ///   1. Reduced QR of `A^T [in_f, r_tot] = Q [in_f, k] @ R_A [k, r_tot]`

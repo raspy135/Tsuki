@@ -922,6 +922,230 @@ fn verify_rust(code: &str, tests: &str, timeout: Duration) -> RewardResult {
     res
 }
 
+/// Extracts the last balanced `\boxed{...}` from `text`, if any.
+fn extract_last_boxed(text: &str) -> Option<String> {
+    let idx = text.rfind("\\boxed{")?;
+    let bytes = text.as_bytes();
+    let mut i = idx + "\\boxed{".len();
+    let mut depth = 1usize;
+    let start = i;
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(text[start..i].trim().to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn normalize_math_str(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for pat in ["\\left", "\\right", "\\!", "\\,", "\\;", "\\:", "$", " "] {
+        s = s.replace(pat, "");
+    }
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac");
+    // Strip outer \text{...} or \mathrm{...}
+    for pfx in ["\\text{", "\\mathrm{", "\\textbf{"] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            if let Some(inner) = rest.strip_suffix('}') {
+                s = inner.to_string();
+            }
+        }
+    }
+    // Strip thousands commas inside plain numbers (e.g. "1,234" -> "1234"), keep coordinate pairs "(1,2)"
+    if !s.contains('(') && !s.contains('[') && s.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-' || c == '.') {
+        s = s.replace(',', "");
+    }
+    s.trim_end_matches('.').to_string()
+}
+
+fn parse_simple_rational(s: &str) -> Option<f64> {
+    if let Ok(v) = s.parse::<f64>() {
+        if v.is_finite() {
+            return Some(v);
+        }
+    }
+    // Handle \frac{a}{b} or -\frac{a}{b}
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else {
+        (false, s)
+    };
+    if let Some(inner) = rest.strip_prefix("\\frac{") {
+        let mut depth = 1usize;
+        let mut split_at = None;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        split_at = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = split_at {
+            let num_s = &inner[..sp];
+            let rem = &inner[sp + 1..];
+            if let Some(den_s) = rem.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+                if let (Ok(a), Ok(b)) = (num_s.parse::<f64>(), den_s.parse::<f64>()) {
+                    if b.abs() > 1e-12 {
+                        let v = a / b;
+                        return Some(if neg { -v } else { v });
+                    }
+                }
+            }
+        }
+    }
+    if let Some((a, b)) = s.split_once('/') {
+        if let (Ok(av), Ok(bv)) = (a.parse::<f64>(), b.parse::<f64>()) {
+            if bv.abs() > 1e-12 {
+                return Some(av / bv);
+            }
+        }
+    }
+    None
+}
+
+fn score_math_boxed(task: &Value, completion: &Completion) -> RewardResult {
+    let expected = task
+        .get("expected_answer")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let content = completion.content.trim();
+    let extracted = extract_last_boxed(content).or_else(|| {
+        // Fallback: last non-empty line after "Answer:" or "Final Answer:"
+        for line in content.lines().rev() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some(idx) = t.to_ascii_lowercase().rfind("answer:") {
+                let tail = t[idx + 7..].trim().trim_matches('*').trim();
+                if !tail.is_empty() {
+                    return Some(tail.to_string());
+                }
+            }
+        }
+        None
+    });
+    let mut bd = BTreeMap::new();
+    let Some(pred_raw) = extracted else {
+        bd.insert("math".into(), 0.0);
+        return RewardResult {
+            score: 0.0,
+            passed: false,
+            breakdown: bd,
+            reason: "no_boxed_answer".into(),
+        };
+    };
+    let p_norm = normalize_math_str(&pred_raw);
+    let e_norm = normalize_math_str(expected);
+    let mut matched = !e_norm.is_empty() && p_norm.eq_ignore_ascii_case(&e_norm);
+    if !matched {
+        if let (Some(pv), Some(ev)) = (parse_simple_rational(&p_norm), parse_simple_rational(&e_norm)) {
+            if (pv - ev).abs() <= 1e-6 * ev.abs().max(1.0) {
+                matched = true;
+            }
+        }
+    }
+    bd.insert("math".into(), if matched { 1.0 } else { 0.0 });
+    RewardResult {
+        score: if matched { 1.0 } else { 0.0 },
+        passed: matched,
+        breakdown: bd,
+        reason: if matched {
+            "math_exact_match".into()
+        } else {
+            format!("math_mismatch:got={p_norm},exp={e_norm}")
+        },
+    }
+}
+
+fn extract_mcq_letter(content: &str) -> Option<char> {
+    let clean_letter = |s: &str| -> Option<char> {
+        let t = s.trim().trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '$' | '*' | '.' | ' '));
+        let mut chars = t.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            let u = c.to_ascii_uppercase();
+            if ('A'..='J').contains(&u) {
+                return Some(u);
+            }
+        }
+        // e.g. "\text{B}"
+        let norm = normalize_math_str(t);
+        let mut nc = norm.chars();
+        if let (Some(c), None) = (nc.next(), nc.next()) {
+            let u = c.to_ascii_uppercase();
+            if ('A'..='J').contains(&u) {
+                return Some(u);
+            }
+        }
+        None
+    };
+    if let Some(b) = extract_last_boxed(content) {
+        if let Some(c) = clean_letter(&b) {
+            return Some(c);
+        }
+        // e.g. "\boxed{(B) ...}"
+        if let Some(first) = b.chars().find(|c| ('A'..='J').contains(&c.to_ascii_uppercase())) {
+            return Some(first.to_ascii_uppercase());
+        }
+    }
+    for line in content.lines().rev() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lc = t.to_ascii_lowercase();
+        for pat in ["answer is ", "answer:", "choice:", "option "] {
+            if let Some(pos) = lc.rfind(pat) {
+                let tail = t[pos + pat.len()..].trim();
+                for tok in tail.split_whitespace().take(2) {
+                    if let Some(c) = clean_letter(tok) {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+        if let Some(c) = clean_letter(t) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn score_mcq_letter(task: &Value, completion: &Completion) -> RewardResult {
+    let expected = task
+        .get("expected_answer")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.trim().chars().next())
+        .map(|c| c.to_ascii_uppercase());
+    let mut bd = BTreeMap::new();
+    let pred = extract_mcq_letter(&completion.content);
+    let matched = expected.is_some() && pred == expected;
+    bd.insert("mcq".into(), if matched { 1.0 } else { 0.0 });
+    RewardResult {
+        score: if matched { 1.0 } else { 0.0 },
+        passed: matched,
+        breakdown: bd,
+        reason: if matched {
+            "mcq_match".into()
+        } else {
+            format!("mcq_mismatch:got={:?},exp={:?}", pred, expected)
+        },
+    }
+}
+
 /// Scores a rollout using the task's primary verifier + always-on anti-loop modifier.
 pub fn score_completion(task: &Value, completion: &Completion) -> RewardResult {
     let vtype = task
@@ -933,6 +1157,8 @@ pub fn score_completion(task: &Value, completion: &Completion) -> RewardResult {
     let primary = match vtype.as_str() {
         "code_sandbox" => score_code_sandbox(task, completion, 12),
         "tool_schema" => score_tool_schema(task, completion),
+        "math_boxed" => score_math_boxed(task, completion),
+        "mcq_letter" => score_mcq_letter(task, completion),
         "anti_loop" => {
             let mut bd = BTreeMap::new();
             bd.insert("base".into(), 1.0);
