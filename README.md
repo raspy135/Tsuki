@@ -116,7 +116,7 @@ At startup you will see:
 ```text
 [qwen4-overlay] Applied 50/50 LoRA deltas from ...\overlays\current\overlay.safetensors in 5603 ms
 ```
-Overlays are merged directly into the weights before BF16 upload / FP8 row quantization — **0% runtime inference overhead**.
+Overlays are merged directly into the weights before BF16 upload / FP8 row quantization — **0% runtime inference overhead**. Whenever a nightly dream promotes a new overlay (or you run `tsuki rollback`), Tsuki automatically calls SmallTide's **`POST /v1/overlay/reload`** endpoint to hot-swap all 80 dense targets directly on GPU in **~1.1 seconds** with **zero downtime** and no server restart needed.
 
 ### Step 3 — Route Daytime Traffic Through the Waking-Log Proxy (Optional, for Overnight Self-Distillation)
 

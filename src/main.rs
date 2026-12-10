@@ -29,8 +29,8 @@ fn run_dream_auto(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 use probe_loop::{run_probe_loop, ProbeLoopArgs};
 use scheduler::{
-    install_windows_schedule, is_idle_enough, uninstall_windows_schedule, waking_idle_minutes,
-    ScheduleInstallArgs,
+    hot_reload_server_overlay, install_windows_schedule, is_idle_enough,
+    uninstall_windows_schedule, waking_idle_minutes, ScheduleInstallArgs,
 };
 use self_distill::{
     print_skills_status, run_consolidate_skills, update_replay_pool, SelfDistillConfig,
@@ -415,6 +415,7 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut hybrid_mode = false;
     let mut consolidate_skills = false;
     let mut auto_promote = false;
+    let mut reload_server = true;
     let mut idle_mins = 0.0f64;
     let mut dry_run = false;
     let replay_path = PathBuf::from(r"C:\Users\raspb\git\tsuki\data\replay_opsd.jsonl");
@@ -473,6 +474,8 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--consolidate-skills" => consolidate_skills = true,
             "--idle-mins" => idle_mins = next_arg(raw, &mut i, k).parse()?,
             "--auto-promote" => auto_promote = true,
+            "--reload-server" => reload_server = true,
+            "--no-reload" => reload_server = false,
             "--no-distill" => use_distill = false,
             "--no-self-distill" => distill_args.self_distill = false,
             "--skills-dir" => distill_args.self_distill_cfg.skills_dir = PathBuf::from(next_arg(raw, &mut i, k)),
@@ -538,7 +541,13 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         run_dream_auto(&dream_args)?;
         if auto_promote {
-            promote_candidate(&dream_args.out_overlay, None, None, None, &gate_cfg)?;
+            let entry = promote_candidate(&dream_args.out_overlay, None, None, None, &gate_cfg)?;
+            if reload_server && (entry.verdict == "PROMOTED" || entry.verdict == "MANUAL") {
+                let _ = hot_reload_server_overlay(
+                    &collect_args.base_url,
+                    current_active_overlay(&gate_cfg.overlays_root).as_deref(),
+                );
+            }
         }
         return Ok(());
     }
@@ -568,7 +577,13 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run_collect(&collect_args)?;
     run_dream_auto(&dream_args)?;
     if auto_promote {
-        promote_candidate(&dream_args.out_overlay, None, None, None, &gate_cfg)?;
+        let entry = promote_candidate(&dream_args.out_overlay, None, None, None, &gate_cfg)?;
+        if reload_server && (entry.verdict == "PROMOTED" || entry.verdict == "MANUAL") {
+            let _ = hot_reload_server_overlay(
+                &collect_args.base_url,
+                current_active_overlay(&gate_cfg.overlays_root).as_deref(),
+            );
+        }
     }
     Ok(())
 }
@@ -629,6 +644,8 @@ fn cmd_promote(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut summary: Option<PathBuf> = None;
     let mut base_eval: Option<PathBuf> = None;
     let mut cand_eval: Option<PathBuf> = None;
+    let mut base_url = "http://127.0.0.1:8001".to_string();
+    let mut reload_server = true;
     let mut i = 1;
     while i < raw.len() {
         let k = raw[i].as_str();
@@ -640,17 +657,25 @@ fn cmd_promote(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--force" => cfg.force = true,
             "--note" => cfg.note = next_arg(raw, &mut i, k),
             "--overlays-root" => cfg.overlays_root = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--base-url" => base_url = next_arg(raw, &mut i, k),
+            "--no-reload" => reload_server = false,
             other => return Err(format!("Unknown promote option: {other}").into()),
         }
         i += 1;
     }
-    promote_candidate(
+    let entry = promote_candidate(
         &overlay_path,
         summary.as_deref(),
         base_eval.as_deref(),
         cand_eval.as_deref(),
         &cfg,
     )?;
+    if reload_server && (entry.verdict == "PROMOTED" || entry.verdict == "MANUAL") {
+        let _ = hot_reload_server_overlay(
+            &base_url,
+            current_active_overlay(&cfg.overlays_root).as_deref(),
+        );
+    }
     Ok(())
 }
 
@@ -710,7 +735,25 @@ fn main() {
         "eval" => cmd_eval(&raw[1..]),
         "dream" => cmd_dream(&raw[1..]),
         "promote" => cmd_promote(&raw[1..]),
-        "rollback" => rollback_overlay(&GateConfig::default().overlays_root),
+        "rollback" => {
+            let mut base_url = "http://127.0.0.1:8001".to_string();
+            let mut reload_server = true;
+            let mut i = 1;
+            while i < raw.len() {
+                match raw[i].as_str() {
+                    "--base-url" => base_url = next_arg(&raw, &mut i, "--base-url"),
+                    "--no-reload" => reload_server = false,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let root = GateConfig::default().overlays_root;
+            rollback_overlay(&root).map(|_| {
+                if reload_server {
+                    let _ = hot_reload_server_overlay(&base_url, current_active_overlay(&root).as_deref());
+                }
+            })
+        }
         "status" => {
             let g = GateConfig::default();
             let d = DistillArgs::default();

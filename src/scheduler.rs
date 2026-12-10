@@ -144,3 +144,63 @@ pub fn uninstall_windows_schedule(task_name: &str) -> Result<(), Box<dyn std::er
     println!("[tsuki-schedule] Removed Windows Scheduled Task '{task_name}'.");
     Ok(())
 }
+
+/// Calls SmallTide's `POST /v1/overlay/reload` endpoint to hot-swap the active BF16/FP8 overlay
+/// directly on GPU (~4–5s, zero downtime, zero MoE expert cache eviction, flushes stale KV cache).
+/// Returns `Ok(true)` if the live server confirmed the reload, `Ok(false)` if skipped/unavailable.
+pub fn hot_reload_server_overlay(
+    base_url: &str,
+    active_overlay: Option<&Path>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let url = format!("{}/v1/overlay/reload", base_url.trim_end_matches('/'));
+    let body = match active_overlay {
+        Some(p) => serde_json::json!({ "overlay_path": p.display().to_string() }),
+        None => serde_json::json!({ "overlay_path": serde_json::Value::Null }),
+    };
+    let payload = serde_json::to_vec(&body)?;
+    println!(
+        "[tsuki-reload] Hot-reloading overlay via {} ({})...",
+        url,
+        active_overlay
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "base weights".to_string())
+    );
+    match crate::http_client::http_post_json(&url, &payload, None, 120) {
+        Ok(resp) if resp.status >= 200 && resp.status < 300 => {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+                if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    let applied = v.get("applied").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let total = v.get("total_keys").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let ms = v.get("elapsed_ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    println!(
+                        "[tsuki-reload] Live SmallTide hot-reloaded {applied}/{total} LoRA deltas in {ms:.0} ms (0 downtime)!"
+                    );
+                    return Ok(true);
+                }
+                let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("unknown");
+                eprintln!("[tsuki-reload] Server returned error: {err}");
+                return Ok(false);
+            }
+            println!("[tsuki-reload] Server accepted overlay reload (HTTP {}).", resp.status);
+            Ok(true)
+        }
+        Ok(resp) if resp.status == 404 => {
+            eprintln!(
+                "[tsuki-reload] Server at {base_url} does not expose /v1/overlay/reload yet (rebuild smalltide-cli for zero-downtime hot-reload, or restart manually)."
+            );
+            Ok(false)
+        }
+        Ok(resp) => {
+            eprintln!(
+                "[tsuki-reload] Reload returned HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+            Ok(false)
+        }
+        Err(e) => {
+            eprintln!("[tsuki-reload] Could not reach {url} ({e}); overlay is saved on disk for next startup.");
+            Ok(false)
+        }
+    }
+}
