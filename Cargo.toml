@@ -3,7 +3,7 @@ name = "tsuki"
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "Backprop-free Dreaming RL engine for Inkling-2-Mini (RD-NS-ROLL + Fixed Method X) in pure Rust + CUDA/HIP"
+description = "Pure-Rust O(1)-VRAM continual RL & self-distillation dreaming engine for SmallTide (Qwen4-35B-A3B & Inkling-2-Mini)"
 
 [dependencies]
 smalltide-core = { path = "../smalltide/crates/smalltide-core" }
