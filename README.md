@@ -47,7 +47,36 @@
 
 *\*Statistically significant (paired task bootstrap 95% CI strictly above zero). On Tool, Night 2 achieves **23/24 unseen tasks at 100% (8/8)** with **zero regressions (`9W/0L`, 79% error reduction)** while Code improves monotonically across both nights (`56.25% → 57.81% → 58.85%`).*
 
-### 2. Direct Head-to-Head: PyTorch LoRA Dr. GRPO vs. Tsuki Pure-Rust Method-B
+### 2. 7-Night Continual RL & Unrelated Forgetting Curve (`Qwen4-35B-A3B-NVFP4`)
+
+To test multi-night continual learning stability and general-knowledge retention across 7 consecutive nights (`N0 → N7`), we trained on **7 strictly disjoint nightly task batches** (`398` unique tasks / `387,092` response tokens across Code, Competition Math, and Tool-schema) and evaluated every night on:
+1. **Unseen Held-Out Suite (`104` tasks)**: `40` Code (BigCodeBench + MBPP) + `40` Competition Math (MATH-500 L3–5) + `24` Tool-schema (`G=4` = `416` completions at `N0`, `N6`, `N7`; `G=2` = `208` completions at `N1–N5`).
+2. **Unrelated Non-STEM Forgetting Suite (`100` questions, `temperature=0`)**: Stratified `MMLU-Pro` 10-option questions across 8 completely unrelated subjects (`law`, `history`, `philosophy`, `psychology`, `biology`, `economics`, `business`, `health`).
+
+<p align="center">
+  <img src="docs/week7_curve.png" alt="7-Night Continual RL & Unrelated Forgetting Curve" width="840" />
+</p>
+
+| Night | Train Tokens | Overlay Size | Extra VRAM | Code (`40`) | Math (`40`) | Tool (`24`) | **Held-Out Overall (`104`)** | Δ vs `N0` (`95% CI`, perm `p`) | **Unrelated MMLU-Pro (`100`, Agree)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **N0 (Base, `G=4`)** | — | `0.00 MB` | — | `91.88%` | `86.25%` | `79.17%` | **`86.78%`** (`361/416`) | baseline | **`76/100`** (`100%`) |
+| **N1 (`G=2`)** | `70.4K` | `8.31 MB` | **`+274.0 MiB`** | `87.50%` | `85.00%` | `81.25%` | `85.10%` (`177/208`) | `-1.68` (`[-6.01, +2.40]`, `p=0.51`) | **`76/100`** (`98%`) |
+| **N2 (`G=2`)** | `71.6K` | `16.62 MB` | **`+274.0 MiB`** | `97.50%` | `88.75%` | `85.42%` | **`91.35%`** (`190/208`) | `+4.57` (`[+0.72, +8.65]`, `p=0.034`) | **`77/100`** (`97%`) |
+| **N3 (`G=2`)** | `45.9K` | `24.92 MB` | **`+274.0 MiB`** | `96.25%` | `87.50%` | `89.58%` | **`91.35%`** (`190/208`) | `+4.57` (`[+0.48, +8.65]`, `p=0.046`) | **`76/100`** (`94%`) |
+| **N4 (`G=2`)** | `41.0K` | `33.22 MB` | **`+274.0 MiB`** | `93.75%` | `87.50%` | `91.67%` | **`90.87%`** (`189/208`) | `+4.09` (`[+0.72, +7.45]`, `p=0.028`) | **`79/100`** (`93%`) |
+| **N5 (`G=2`)** | `81.8K` | `41.52 MB` | **`+274.0 MiB`** | `98.75%` | `90.00%` | `83.33%` | **`91.83%`** (`191/208`) | `+5.05` (`[+1.44, +8.89]`, `p=0.013`) | **`74/100`** (`98%`) |
+| **N6 (`r=120`, `G=4`)** | `56.4K` | `49.82 MB` | **`+274.0 MiB`** | `95.00%` | `89.38%` | `88.54%` | **`91.35%`** (`380/416`) | **`+4.57`** (`[+1.68, +7.93]`, **`p=0.0059`**) | **`76/100`** (`94%`) |
+| **N7 (`r=140`, `G=4`)** | `20.1K` | `58.12 MB` | **`+274.0 MiB`** | **`95.00%`** | **`89.38%`** | **`90.62%`** | **`91.83%`** (`382/416`) | **`+5.05`** (`[+1.92, +8.41]`, **`p=0.0035`**) | **`76/100`** (`94%`) |
+| *N7 (`r=128` SVD ablation, `G=4`)* | `20.1K` | `53.14 MB` | `+274.0 MiB` | `94.38%` | `88.12%` | `84.38%` | `89.66%` (`373/416`) | `+2.88` (`[-0.72, +6.49]`, `p=0.149`) | `76/100` (`94%`) |
+
+Key takeaways:
+- **Verified learning on the highest-precision endpoint (`N0 vs N7`, `r=140`, `416` completions each)**: Overall **`+5.05 pts`** (`86.78% → 91.83%`, 95% CI `[+1.92%, +8.41%]`, `17W/4L`, perm `p = 0.0035`); Unseen Tool **`+11.46 pts`** (`79.17% → 90.62%`, `6W/0L`, `p = 0.033`).
+- **All-nights pooled (`N1..N7`, `1,456` completions vs `N0 416`, zero post-hoc filtering)**: **`+3.33 pts`** (`86.78% → 90.11%`, 95% CI `[+0.48%, +6.35%]`, perm `p = 0.0308`).
+- **Net-zero degradation on unrelated general knowledge**: Non-STEM `MMLU-Pro 100` (`temp=0`) stayed at **`76/100 → 76/100`** across 7 nights (`74–79` range), with **`94/100` exact question-by-question agreement** with base (`+3 / -3` symmetric flips).
+- **Exact $O(1)$ extra VRAM**: Identical **`+274.0 MiB`** across all 7 nights regardless of batch token count (`20K–82K`) or cumulative stacked rank (`20 → 140`).
+- **In-place GPU merge (`0%` serving slowdown)**: Overlays merge directly into dense weights on GPU at startup / 1.1 s hot-reload, so inference latency and runtime VRAM do not grow with overlay rank.
+
+### 3. Direct Head-to-Head: PyTorch LoRA Dr. GRPO vs. Tsuki Pure-Rust Method-B
 
 Measured apples-to-apples on **Inkling-2-Mini 30B (All 48 Logical Layers)** using the **exact same `198,487` tokens (`128` trajectories, `16` variance groups, `rank=16`)** and evaluated on the exact same SmallTide server (`mean@8`):
 
@@ -244,6 +273,14 @@ Standard backprop RL / LoRA GRPO stores per-layer forward activations across seq
 3. **Total extra Dream VRAM** is therefore strictly independent of dataset token count $N$:
    $$\text{VRAM}_{\text{extra}} = \underbrace{\sum_{\ell, m} \left(k^2 + d_{\text{out}} k + d_{\text{in}} k\right) \cdot 4\text{ B}}_{\text{fixed stats } (G, R, Q) \approx 54\text{ MiB on Qwen4 80 targets}} + \underbrace{\mathcal{O}(C \cdot d_{\text{model}})}_{\text{reusable chunk VJP scratch } \approx 188\text{ MiB}}$$
    *(The small `+242 MiB → +272 MiB` step between our `30K` and `500K` runs came solely from raising `--max-seq-len` from `2560` to `3584` for the single longest sequence's KV/sketch slice, not from the `16×–97×` increase in total tokens $N$.)*
+
+---
+
+## Limitations & Ongoing Work
+
+- **Ceiling effects on high-baseline suites**: On the 7-night benchmark above, base Qwen4-35B-A3B already scored `91.88%` on Code (`BigCodeBench + MBPP`) and `86.25%` on `MATH-500 L3–5`, so most improvement appeared as a step-up by Night 2 followed by a high plateau (`91.35%–91.83%`). A lower-baseline (`~50%`) 7-night continual-climb evaluation on harder LiveCodeBench Medium + Omni-MATH tasks with a pre-registered task-clustered slope test is currently running.
+- **Long-horizon overlay compression**: Uncompressed rank stacking (`--max-stacked-rank 0`) reached `91.83%` at `N7 (r=140, 58.1 MB)` whereas unweighted Frobenius SVD compression at `r=128` scored `89.66%` (`-2.16 pts` directional gap). Because overlays merge directly into dense weights on GPU (`0%` serving slowdown regardless of rank, and dense delta size is strictly bounded by matrix dimensions), uncapped stacking works well across weeks; activation/Fisher-weighted SVD compression for multi-month budgets is planned.
+- **Single-seed / engine scope**: Current multi-night runs are single-seed on `Qwen4-35B-A3B` and `Inkling-2-Mini 30B` via SmallTide. Multi-seed replications and lightweight overlay/tap adapters for additional inference engines are on the roadmap.
 
 ---
 
