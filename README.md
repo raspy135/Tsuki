@@ -1,6 +1,6 @@
 # Tsuki (月)
 
-![SmallTide × Tsuki — Serves by day. Learns by night.](docs/banner.jpg)
+![SmallTide × Tsuki — Serves by day. Learns by night.](docs/banner.png)
 
 **Serves by day. Learns by night.**
 
