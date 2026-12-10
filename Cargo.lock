@@ -126,6 +126,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "smalltide-model-qwen4"
+version = "0.3.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smalltide-core",
+ "smalltide-io",
+ "smalltide-tide",
+]
+
+[[package]]
 name = "smalltide-tide"
 version = "0.3.6"
 dependencies = [
@@ -176,6 +187,7 @@ dependencies = [
  "smalltide-core",
  "smalltide-io",
  "smalltide-model-inkling2",
+ "smalltide-model-qwen4",
  "smalltide-tide",
 ]
 

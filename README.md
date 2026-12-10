@@ -1,46 +1,236 @@
 # Tsuki (月)
 
-**Standalone overnight RLVR / GRPO trainer & waking-log proxy for local LLM engines.**
+![SmallTide × Tsuki — Serves by day. Learns by night.](docs/banner.jpg)
 
-Tsuki captures high-signal daytime trajectories (retries, aborts, tool-call recoveries, loops, coding turns) through a zero-dependency OpenAI-compatible proxy, then runs verifiable overnight **Dr. GRPO** training to bake compact weight **overlays** (BF16 dense+router delta for SmallTide / Inkling-2-Mini, or standard PEFT / GGUF LoRA for vLLM, SGLang, llama.cpp, and Ollama) gated against held-out regressions.
+**Serves by day. Learns by night.**
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture and roadmap.
+**Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+0.24 GB` extra VRAM ($O(1)$ in tokens & context length)**, **zero Python/PyTorch**, and **0% serving slowdown**.
 
-## Quick Start
+> Runs Qwen4-35B-A3B full 40-layer continual RL on **16–96 GB GPUs** — and on larger GPUs (e.g., RTX PRO 6000 96 GB), dreams right alongside your live serving engine.
 
-### 1. Daytime Waking-Log Proxy (Zero Dependencies)
+---
+
+## Why Tsuki + SmallTide?
+
+| | Typical 35B RL (PyTorch LoRA / GRPO) | **SmallTide × Tsuki (Pure Rust)** |
+| :--- | :--- | :--- |
+| **GPU Requirement** | `48–80 GB+` (OOM on 24–32 GB cards) | **`16 GB+`** (same checkpoint via TideLM paging) |
+| **Extra Training VRAM** | `+21–41 GB` (activations + grads + Adam) | **`+0.24 GB` (`+242–256 MiB`, $O(1)$ flat)** |
+| **Compute Scaling** | $O(T^2)$ attention backprop × multi-epoch | **$O(1)$ per-token Method-B VJP · 1-pass closed-form** |
+| **Runtime Stack** | Python + PyTorch + CUDA venv | **Single native Rust binary (zero Python)** |
+| **Serving Overhead** | Runtime LoRA adapter matmul cost | **`0%` (direct BF16/FP8 merge at startup)** |
+| **Long-Term Overlay Size** | Grows per adapter / checkpoint | **`≤ 32 MB` forever** (Rank-64 SVD + 14-gen rollback) |
+
+---
+
+## Measured Results (Verified, Zero Hype)
+
+### 1. Qwen4-35B-A3B-NVFP4 — Full-40L Multi-Night Continual RL (80 Dense Targets, Zero Coda Bias)
+
+- **System & Memory ($O(1)$ Verified Across 97× More Response Tokens Alongside Live `:8001` Server on RTX PRO 6000)**:
+  - `30K` ctx / `3.8K` resp (`12` waking-log OPSD episodes): **`+242.0 MiB`** extra VRAM
+  - `169K` ctx / `123K` resp (`119` RLVR seqs — **32×** more resp tokens): **`+256.0 MiB`** extra VRAM
+  - `500K` ctx / `372K` resp (`323` RLVR seqs — **97×** more resp tokens): **`+272.0 MiB`** extra VRAM (flat $O(1)$!)
+  - Stage 2B Method-B throughput: **`368–399 resp tok/s`** across all 40 layers
+  - Overlay size: **`6.65 MiB`** (Night 1) → **`13.29 MiB`** (Night 2 stacked via `--init-overlay`, capped at `≤ 32 MB` forever via Rank-64 Eckart-Young SVD), merged in `~5.6s` at startup with **0% serving slowdown**
+  - Natural depth allocation (zero artificial caps): **97.7%** of KL budget placed in mid/deep spine (`L15–L34`) on waking-log OPSD; peak SNR in `B5_L25-29` (`Night 1`) and `B6_L30-34` (`Night 2`) on RLVR.
+
+- **Held-Out Unseen Quality (`scale100_test`, 48 Unseen Tasks × `G=8` = 384 Completions Each, Paired Task Bootstrap)**:
+
+| Variant | Tool (24 unseen × 8 = 192) | Code (24 unseen × 8 = 192) | **Overall (384)** | Paired 95% CI / W–L | Blind `eval_gate` (10) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Base Qwen4-35B-A3B** | `163/192 (84.90%)` | `108/192 (56.25%)` | `271/384 (70.57%)` | baseline | `9/10 (0.900)` |
+| **Tsuki Night 1 (`g8_n1`, `6.65 MiB`)** | `178/192 (92.71%)` **`+7.81 pts`*** | `111/192 (57.81%)` `+1.56 pts` | `289/384 (75.26%)` `+4.69 pts` | `[-1.04%, +10.16%]` · `17W/9L` | **`9/10 (0.920)`** |
+| **Tsuki Night 2 On-Policy (`g8_n2`, `13.29 MiB`)** | **`186/192 (96.88%)`** **`+11.98 pts`** (**`9W/0L`**) | **`113/192 (58.85%)`** **`+2.60 pts`** (`8W/6L`) | **`299/384 (77.86%)`** **`+7.29 pts`*** | **`[+1.30%, +13.28%]` · `17W/6L`** | `8/10 (0.840, 0 loops)` |
+
+*\*Statistically significant (paired task bootstrap 95% CI strictly above zero). On Tool, Night 2 achieves **23/24 unseen tasks at 100% (8/8)** with **zero regressions (`9W/0L`, 79% error reduction)** while Code improves monotonically across both nights (`56.25% → 57.81% → 58.85%`).*
+
+### 2. Direct Head-to-Head: PyTorch LoRA Dr. GRPO vs. Tsuki Pure-Rust Method-B
+
+Measured apples-to-apples on **Inkling-2-Mini 30B (All 48 Logical Layers)** using the **exact same `198,487` tokens (`128` trajectories, `16` variance groups, `rank=16`)** and evaluated on the exact same SmallTide server (`mean@8`):
+
+| Metric | PyTorch LoRA Dr. GRPO (4 epochs, grad ckpt) | **Tsuki Pure-Rust Method-B (1 pass)** | Advantage |
+| :--- | :---: | :---: | :---: |
+| **Extra Training VRAM** | `+12.84 GiB` (`41.61 GiB` peak) | **`+0.60 GiB`** (`+610 MiB`, `18.48 GiB` peak) | **`21.6×` less extra VRAM** |
+| **Training Wall Time** | `6,758 s` (`112.6 min` · `1,580 s/epoch`) | **`285.3 s`** (`4.8 min`) | **`23.7×` faster** |
+| **Overlay Size** | `17.16 MB` (`126` LoRA targets) | **`6.57 MB`** (`40` LoRA targets) | **`2.6×` smaller** |
+| **In-Distribution (`night1`, 144)** | `56.94% → 63.19%` (`+6.25 pts`) | `56.94% → 61.81%` (`+4.86 pts`) | Matched within `1.4 pts` |
+| **Held-Out Unseen (`test32`, 256)** | `57.81% → 55.47%` (`-2.34 pts`, overfit) | **`57.81% → 58.59%`** (`+0.78 pts`) | **`+3.12 pts` better unseen generalization** |
+
+*Note on Qwen4-35B-A3B PyTorch GRPO: BF16 dequantized weights alone require `~70 GB` VRAM before activations/gradients/optimizer states (cannot fit alongside a live server even on a 96 GB GPU, and OOMs 24–48 GB cards), and no official HuggingFace `modeling_qwen4.py` exists yet — highlighting why native SmallTide × Tsuki (`+0.27 GB` extra VRAM, pure Rust) unlocks continual RL on consumer and workstation GPUs.*
+
+- **Inkling-2-Mini `scale100_test` (`mean@8`, 384 completions, `487K` train tokens, `+610 MiB` $O(1)$ VRAM)**: Tool **`+8.33 pts`** (`68.2% → 76.6%`, `95% CI [+1.0%, +17.2%]`, statistically significant).
+
+---
+
+## Quick Install for SmallTide Users (Windows)
+
+### Prerequisite — Clone Side-by-Side
+
+Tsuki links directly against SmallTide's native Rust/CUDA engine crates (`../smalltide`):
 
 ```powershell
-# Hijack :8000 -> upstream SmallTide/vLLM/llama-server on :8001
+git clone https://github.com/raspy135/SmallTide.git smalltide
+git clone https://github.com/raspy135/Tsuki.git tsuki
+cd tsuki
+```
+
+### Step 1 — Run the One-Command Installer
+
+From your `tsuki` folder (PowerShell):
+
+```powershell
+.\install.ps1
+```
+
+What `install.ps1` does automatically:
+1. Detects your NVIDIA GPU compute capability (`sm_XX`) and builds `target\release\tsuki.exe` (pure Rust, zero Python).
+2. Updates `smalltide-cli.exe` (if not currently running) with `SMALLTIDE_OVERLAY` & `--overlay` support.
+3. Initializes `overlays/`, `skills/`, `reports/`, and `data/waking_logs/`.
+4. Wires `SMALLTIDE_OVERLAY=<tsuki>\overlays\current\overlay.safetensors` into your SmallTide `.env.qwen4*` preset (creating a `.bak` backup first). If no dream has run yet, SmallTide gracefully starts with base weights.
+5. Registers the Windows Task Scheduler nightly job (`TsukiNightlyDream`, default `00:00` daily, skips if waking logs had activity within 20 minutes).
+
+Optional flags:
+```powershell
+.\install.ps1 -SmallTideDir C:\path\to\smalltide -DreamTime 02:30 -IdleMins 20
+.\install.ps1 -NoSchedule      # Skip Task Scheduler registration
+.\install.ps1 -NoEnvPatch      # Don't touch SmallTide .env files
+```
+
+### Step 2 — Start SmallTide with Automatic Overlay Loading
+
+Either let your patched `.env` handle it automatically:
+```powershell
+cd C:\path\to\smalltide
+.\target\release\smalltide-cli.exe serve .env.qwen4.rtx-pro-6000
+```
+Or pass `--overlay auto` (or an explicit path) on the CLI at any time:
+```powershell
+.\target\release\smalltide-cli.exe serve .env.qwen4.rtx-pro-6000 --overlay auto
+```
+At startup you will see:
+```text
+[qwen4-overlay] Applied 50/50 LoRA deltas from ...\overlays\current\overlay.safetensors in 5603 ms
+```
+Overlays are merged directly into the weights before BF16 upload / FP8 row quantization — **0% runtime inference overhead**.
+
+### Step 3 — Route Daytime Traffic Through the Waking-Log Proxy (Optional, for Overnight Self-Distillation)
+
+```powershell
 .\tsuki-proxy.cmd
-# Or explicitly:
-python -m tsuki proxy --listen 0.0.0.0:8000 --upstream http://127.0.0.1:8001 --log-users ryan
 ```
+Point your agent/client at `http://127.0.0.1:8000` (which forwards cleanly to SmallTide on `:8001`). Add `#nolearn` to any message you want excluded; PII (emails, paths, API keys) is automatically redacted during distillation.
 
-- Set each client's API Key to `tsuki-<name>` (e.g. `tsuki-ryan`, `tsuki-opencode`) for isolated `data/waking_logs/<user>/YYYY-MM-DD.jsonl` folders.
-- Live stats: `GET http://127.0.0.1:8000/tsuki/stats` or `python -m tsuki logs`.
+---
 
-### 2. RLVR Rollouts, Dr. GRPO Training & Eval Gate
+## Everyday CLI Commands
 
 ```powershell
-# Run held-out Eval Gate against live server:
-python -m tsuki eval --config configs\inkling2_smalltide.toml
+# Check active overlay, version history, skills count & idle status
+.\target\release\tsuki.exe status
 
-# Distill daytime waking logs into dream RLVR tasks:
-python -m tsuki dream --config configs\inkling2_smalltide.toml --out data\dreams.jsonl
+# Run a full overnight cycle manually right now (distill -> self-distill -> Method-B dream -> Eval Gate -> promote)
+.\run-tonight.cmd
+# Or explicitly:
+.\target\release\tsuki.exe sleep --opsd --auto-promote --consolidate-skills
 
-# Collect G=8 rollouts per task & score with sandboxed code/tool/anti-loop verifiers:
-python -m tsuki collect --config configs\inkling2_smalltide.toml --out data\rollouts.jsonl
+# View or consolidate self-distilled skills (skills/DISTILLED_SKILLS.md & QUICK_DREAM_PROMPT.md)
+.\target\release\tsuki.exe skills show
+.\target\release\tsuki.exe skills consolidate --base-url http://127.0.0.1:8001 --model qwen4-35b-a3b
 
-# Train Dr. GRPO overlay (use your PyTorch CUDA venv):
-C:\Users\raspb\git\smalltide\experiments\loop_study\venv\Scripts\python.exe -m tsuki train --config configs\inkling2_smalltide.toml --rollouts data\rollouts.jsonl --out overlays\cand\overlay.safetensors
+# Atomically roll back to the previous overlay version (14-generation history)
+.\target\release\tsuki.exe rollback
 
-# Run the complete automated midnight cycle (collect -> train -> eval gate -> promote/rollback + morning report):
-C:\Users\raspb\git\smalltide\experiments\loop_study\venv\Scripts\python.exe -m tsuki sleep --config configs\inkling2_smalltide.toml
-
-# Manage versioned overlays:
-python -m tsuki overlays
-python -m tsuki rollback
+# Manage Windows nightly schedule
+.\target\release\tsuki.exe schedule status
+.\target\release\tsuki.exe schedule install --time 00:00 --idle-mins 20
+.\target\release\tsuki.exe schedule uninstall
 ```
 
-For **vLLM / SGLang / llama.cpp / Ollama**, copy [configs/generic_peft.toml](configs/generic_peft.toml) (uses `backend = "hf_peft"` and exports standard PEFT LoRA + optional GGUF LoRA).
+---
+
+## Manual Training with Custom Datasets
+
+You don't have to rely only on daytime proxy logs — you can feed your own JSONL datasets directly into Tsuki at any time.
+
+### Option A — Bring Your Own Scored Rollouts or Preference Pairs (`--rollouts`)
+
+Provide a JSONL file where each line is a scored completion grouped by `task_id` (requires at least one positive and one negative sample per `task_id`, e.g., RLVR pass/fail groups or DPO-style chosen/rejected pairs):
+
+```json
+{"task_id": "t1", "messages": [{"role": "user", "content": "Write fizzbuzz in Rust."}], "content": "fn main() { ... }", "passed": true, "reward": 1.0}
+{"task_id": "t1", "messages": [{"role": "user", "content": "Write fizzbuzz in Rust."}], "content": "broken code", "passed": false, "reward": 0.0}
+```
+
+Optional fields per row: `"tools"` (OpenAI tool schemas), `"reasoning_content"` (thinking trace), `"tool_calls"` (OpenAI tool call array), and `"finish_reason"` (rows with `"finish_reason": "length"` are automatically filtered out). Nested `{"task_id": "t1", "messages": [...], "samples": [...]}` format is also supported.
+
+Run a single-pass full-40L closed-form dream directly on your file:
+
+```powershell
+.\target\release\tsuki.exe dream `
+  --model-dir "C:\path\to\smalltide\models\Qwen4-35B-A3B-NVFP4" `
+  --rollouts .\my_rollouts.jsonl `
+  --out .\overlays\custom_run\overlay.safetensors
+```
+
+To continue training on top of an existing overlay (multi-round RL, auto-compressed to `≤ 32 MB`), add `--init-overlay .\overlays\custom_run\overlay.safetensors`.
+
+### Option B — Generate & Auto-Verify Rollouts from Your Own Task Suite (`collect` → `dream`)
+
+If you have prompts with automated tests (`python_test`, `rust_test`, `tool_schema`, `json_schema`, `exact_match`), Tsuki can sample rollouts from SmallTide (or any OpenAI-compatible server), verify them in pure Rust, and train in two commands:
+
+```json
+{"id": "my_py_1", "verifier": "python_test", "messages": [{"role": "user", "content": "Write `def add(a, b): ...`"}], "test_code": "assert add(2, 3) == 5"}
+{"id": "my_tool_1", "verifier": "tool_schema", "messages": [{"role": "user", "content": "Read src/main.rs"}], "tools": [...], "require_tool_call": true, "expected_tool": "fs_read", "expected_args": {"path": "src/main.rs"}}
+```
+
+```powershell
+.\target\release\tsuki.exe collect `
+  --base-url http://127.0.0.1:8001 --model qwen4-35b-a3b `
+  --tasks .\my_tasks.jsonl --out .\data\my_rollouts.jsonl -G 4 --max-tokens 3072
+
+.\target\release\tsuki.exe dream `
+  --model-dir "C:\path\to\smalltide\models\Qwen4-35B-A3B-NVFP4" `
+  --rollouts .\data\my_rollouts.jsonl `
+  --out .\overlays\custom_run\overlay.safetensors
+```
+
+### Option C — Self-Distillation / Hindsight Episodes (`--opsd-tasks`)
+
+Feed curated prompt + `observed_response` + `skill_rule` / `hindsight_note` episodes for On-Policy Self-Distillation (optionally combined with `--rollouts` via `--hybrid-rlvr`):
+
+```powershell
+.\target\release\tsuki.exe dream `
+  --model-dir "C:\path\to\smalltide\models\Qwen4-35B-A3B-NVFP4" `
+  --opsd-tasks .\my_opsd.jsonl `
+  --out .\overlays\custom_opsd\overlay.safetensors
+```
+
+### Load Your Custom Overlay in SmallTide
+
+```powershell
+# Load directly without touching overlays\current
+.\smalltide-cli.exe serve .env.qwen4.rtx-pro-6000 --overlay C:\path\to\tsuki\overlays\custom_run\overlay.safetensors
+```
+
+Or copy it to `overlays\current\overlay.safetensors` to use `--overlay auto`.
+
+---
+
+## Architecture Overview
+
+1. **Waking-Log Reverse Outcome Linker (`distiller.rs`) & Local AI Self-Distillation (`self_distill.rs`)**:
+   - Single-pass reverse-chronological `tool_call_id` linking detects `user_correction`, `tool_recovery`, `tool_failure`, `tool_success`, and `loop_retry_abort` episodes in `< 0.1s`, redacts PII / `#nolearn`, and uses the local model to distill reusable skills (`skills/DISTILLED_SKILLS.md`) and clean hindsight guidance.
+2. **Method-B Full-Layer Token-Local VJP + Null-Space Woodbury (`dream_qwen4.rs` / `dream.rs`)**:
+   - **Phase 0**: On-GPU Canary null-space basis `U0` protecting general capabilities.
+   - **Stage 1**: On-GPU null-space activation sketch `Q_l` + exact Top-64 sparse unembed & `final_hc_mixer` pullback.
+   - **Stage 2B**: Exact per-layer Token-Local VJP (cuts $O(T^2)$ attention backward; keeps exact Shared Expert + NVFP4 Top-8 MoE + Hyper-Connection VJP) + closed-form Woodbury solve + Eckart-Young SVD rank compression.
+   - **Stage 3 & 4**: Symmetric 8-block Equal-KL Method X QP + Hard Canary KL Ray Line Search + Live-Route MoE Audit.
+3. **Versioned Overlay Store & Eval Gate (`store.rs`, `overlay.rs`)**:
+   - Automatic KL / regression gating, Rank-64 Eckart-Young SVD stacking cap (`≤ 32 MB` forever), 14-generation auto-rotation, Markdown morning reports (`reports/<version>.md`), and instant atomic `tsuki rollback`.
+
+---
+
+## License
+
+MIT

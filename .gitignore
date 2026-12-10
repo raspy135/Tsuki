@@ -1,9 +1,11 @@
-# Private local waking logs, overlays, and run artifacts (NEVER commit!)
+# Private local waking logs, overlays, skills, and run artifacts (NEVER commit!)
 data/
 overlays/
 reports/
+skills/
 *.jsonl
 !tasks/*.jsonl
+tasks/distilled_waking.jsonl
 *.safetensors
 *.pt
 *.gguf

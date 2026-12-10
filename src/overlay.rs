@@ -1,6 +1,7 @@
 //! Pure-Rust BF16 `.safetensors` writer and in-place BF16/F32 LoRA application
 //! 100% compatible with SmallTide's `DenseOverlay` (`SMALLTIDE_OVERLAY`).
 
+use crate::linalg::{matmul_rm, qr_reduced, svd_compress_woodbury};
 use smalltide_io::quant::{bf16_to_f32, f32_to_bf16};
 use smalltide_io::safetensors::inspect_safetensors_header;
 use std::collections::{BTreeMap, HashMap};
@@ -27,6 +28,8 @@ pub enum TargetRole {
     WoUd,
     GateAttn,
     Router,
+    Qwen4AttnOut,
+    Qwen4SharedDown,
 }
 
 /// Applies `base_bf16 + scale * (B @ A)` returning a fresh BF16 byte buffer `[out_f * in_f * 2]`.
@@ -199,8 +202,59 @@ pub fn load_overlay_safetensors(
     Ok(out)
 }
 
+/// Hard cumulative LoRA rank cap across multi-night stacking (`rank <= 64` => <= ~32 MB forever!).
+pub const MAX_STACKED_RANK: usize = 64;
+
+/// Exact Eckart-Young rank compression of `B @ A` (`B: [out_f, r_tot]`, `A: [r_tot, in_f]`) down to `max_rank`:
+///   1. Reduced QR of `A^T [in_f, r_tot] = Q [in_f, k] @ R_A [k, r_tot]`
+///   2. Exact factor `C^T = R_A @ B^T [k, out_f]` so `B @ A == (C^T)^T @ Q^T`
+///   3. Exact Jacobi SVD via `svd_compress_woodbury` keeping top `max_rank` singular values.
+fn compress_lora_rank(
+    a_cat: &[f32],
+    b_cat: &[f32],
+    in_f: usize,
+    out_f: usize,
+    r_tot: usize,
+    max_rank: usize,
+) -> (Vec<f32>, Vec<f32>, usize) {
+    if r_tot <= max_rank {
+        return (a_cat.to_vec(), b_cat.to_vec(), r_tot);
+    }
+    // 1. A_t [in_f, r_tot]
+    let mut a_t = vec![0.0f32; in_f * r_tot];
+    for r in 0..r_tot {
+        for c in 0..in_f {
+            a_t[c * r_tot + r] = a_cat[r * in_f + c];
+        }
+    }
+    let (q, k_act) = qr_reduced(&a_t, in_f, r_tot);
+    if k_act == 0 {
+        return (vec![0.0f32; in_f], vec![0.0f32; out_f], 1);
+    }
+    // 2. R_A [k_act, r_tot] = Q^T [k_act, in_f] @ A_t [in_f, r_tot]
+    let mut q_t = vec![0.0f32; k_act * in_f];
+    for c in 0..in_f {
+        for j in 0..k_act {
+            q_t[j * in_f + c] = q[c * k_act + j];
+        }
+    }
+    let r_a = matmul_rm(&q_t, &a_t, k_act, in_f, r_tot);
+    // B_t [r_tot, out_f]
+    let mut b_t = vec![0.0f32; r_tot * out_f];
+    for o in 0..out_f {
+        for r in 0..r_tot {
+            b_t[r * out_f + o] = b_cat[o * r_tot + r];
+        }
+    }
+    // C_t [k_act, out_f] = R_A @ B_t
+    let c_t = matmul_rm(&r_a, &b_t, k_act, r_tot, out_f);
+    // 3. Exact Eckart-Young SVD compression -> (A_new [r_out, in_f], B_new [out_f, r_out], r_out)
+    svd_compress_woodbury(&q, &c_t, in_f, out_f, k_act, max_rank)
+}
+
 /// Stacks a previous night's `(A_prev, B_prev)` with a new night's `(A_new, sc_new * B_new)`
-/// into one exact cumulative LoRA adapter of rank `rank_prev + rank_new` (solving any single-night rank ceiling!).
+/// into one cumulative LoRA adapter, applying exact Eckart-Young SVD compression whenever
+/// `rank_prev + rank_new > MAX_STACKED_RANK` so file size & load time stay bounded forever!
 pub fn stack_with_prev_overlay(
     prev: &HashMap<String, (usize, usize, usize, Vec<f32>, Vec<f32>)>,
     adapters: &[LowRankAdapter],
@@ -215,15 +269,16 @@ pub fn stack_with_prev_overlay(
         let has_new = sc.abs() >= 1e-4;
         if let Some((rp, in_p, out_p, a_p, b_p)) = prev.get(&ad.key) {
             if !has_new {
+                let (a_c, b_c, r_c) = compress_lora_rank(a_p, b_p, *in_p, *out_p, *rp, MAX_STACKED_RANK);
                 out_adapters.push(LowRankAdapter {
                     key: ad.key.clone(),
                     layer_idx: ad.layer_idx,
                     role: ad.role,
                     out_f: *out_p,
                     in_f: *in_p,
-                    rank: *rp,
-                    a: a_p.clone(),
-                    b: b_p.clone(),
+                    rank: r_c,
+                    a: a_c,
+                    b: b_c,
                 });
                 out_scales.push(1.0);
             } else {
@@ -240,15 +295,17 @@ pub fn stack_with_prev_overlay(
                         b_cat.push(ad.b[r * ad.rank + j] * sc);
                     }
                 }
+                let (a_c, b_c, r_c) =
+                    compress_lora_rank(&a_cat, &b_cat, ad.in_f, ad.out_f, r_tot, MAX_STACKED_RANK);
                 out_adapters.push(LowRankAdapter {
                     key: ad.key.clone(),
                     layer_idx: ad.layer_idx,
                     role: ad.role,
                     out_f: ad.out_f,
                     in_f: ad.in_f,
-                    rank: r_tot,
-                    a: a_cat,
-                    b: b_cat,
+                    rank: r_c,
+                    a: a_c,
+                    b: b_c,
                 });
                 out_scales.push(1.0);
             }

@@ -755,6 +755,7 @@ pub fn run_probe_loop(args: &ProbeLoopArgs) -> Result<(), Box<dyn std::error::Er
                     TargetRole::WoUd => base_layers[pl_i].wo_norm,
                     TargetRole::GateAttn => base_layers[pl_i].gate_norm,
                     TargetRole::Router => base_layers[pl_i].router_norm,
+                    TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
                 };
                 let bn = l2_norm(&b);
                 if bn > 1e-8 && w_norm > 1e-8 {

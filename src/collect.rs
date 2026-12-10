@@ -45,7 +45,7 @@ impl Default for CollectArgs {
             out_jsonl: PathBuf::from(r"C:\Users\raspb\git\tsuki\data\rollouts_latest.jsonl"),
             group_size: 4,
             concurrency: 2,
-            max_tokens: 2048,
+            max_tokens: 8192,
             temperature: 0.7,
             top_p: 0.95,
             timeout_secs: 240,
@@ -82,7 +82,7 @@ impl Default for EvalArgs {
             gate_jsonl: Some(PathBuf::from(r"C:\Users\raspb\git\tsuki\tasks\eval_gate.jsonl")),
             out_json: None,
             concurrency: 2,
-            max_tokens: 2048,
+            max_tokens: 8192,
             timeout_secs: 240,
             limit: 0,
         }

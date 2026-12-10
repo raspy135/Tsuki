@@ -3,30 +3,58 @@ mod collect;
 mod compare;
 mod distiller;
 mod dream;
+mod dream_qwen4;
 mod http_client;
 mod linalg;
 mod overlay;
 mod probe_loop;
 mod pullback;
+mod scheduler;
+mod self_distill;
+mod store;
 mod verifiers;
 
 use collect::{run_collect, run_eval, CollectArgs, EvalArgs};
 use compare::{run_compare, CompareArgs};
 use distiller::{run_distill, DistillArgs};
 use dream::{run_dream, DreamArgs};
+use dream_qwen4::{is_qwen4_model_dir, run_dream_qwen4};
+
+fn run_dream_auto(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if is_qwen4_model_dir(&args.model_dir) {
+        run_dream_qwen4(args)
+    } else {
+        run_dream(args)
+    }
+}
 use probe_loop::{run_probe_loop, ProbeLoopArgs};
+use scheduler::{
+    install_windows_schedule, is_idle_enough, uninstall_windows_schedule, waking_idle_minutes,
+    ScheduleInstallArgs,
+};
+use self_distill::{
+    print_skills_status, run_consolidate_skills, update_replay_pool, SelfDistillConfig,
+};
 use std::path::PathBuf;
+use store::{
+    current_active_overlay, print_store_status, promote_candidate, rollback_overlay, GateConfig,
+};
 
 fn usage() {
     eprintln!(
-        "tsuki — Pure-Rust Backprop-Free Dreaming RL Engine for Inkling-2-Mini (Zero Python)\n\n\
+        "tsuki — Pure-Rust Backprop-Free Dreaming RL & Self-Distillation Engine (Zero Python)\n\n\
          Subcommands:\n  \
-           tsuki distill [OPTIONS]   Distill waking_logs/**.jsonl into compact verifiable tasks\n  \
-           tsuki collect [OPTIONS]   Collect & RLVR-score G rollouts/task from SmallTide/OpenAI\n  \
-           tsuki eval    [OPTIONS]   Deterministic temp=0 evaluation (+ Canary anchor export)\n  \
-           tsuki dream   [OPTIONS]   Backprop-free RD-NS-ROLL + Fixed Method X -> overlay.safetensors\n  \
-           tsuki sleep   [OPTIONS]   Full overnight pipeline: distill -> collect -> dream\n  \
-           tsuki compare --a A.jsonl --b B.jsonl   Paired bootstrap of two `collect` files (B - A)\n\n\
+           tsuki distill  [OPTIONS]  Link tool outcomes & self-distill skills/hindsight from waking_logs\n  \
+           tsuki skills   [CMD]      show | consolidate (merge duplicates + update Quick Dream prompt)\n  \
+           tsuki collect  [OPTIONS]  Collect & RLVR-score G rollouts/task from SmallTide/OpenAI\n  \
+           tsuki eval     [OPTIONS]  Deterministic temp=0 evaluation (+ Canary anchor export)\n  \
+           tsuki dream    [OPTIONS]  Full-48L Method-B VJP + Woodbury (RLVR, OPSD, or Hybrid)\n  \
+           tsuki sleep    [OPTIONS]  Full overnight cycle: idle-check -> distill -> dream -> gate -> promote\n  \
+           tsuki promote  <OVERLAY>  Run Eval Gate, archive version, write morning report & promote\n  \
+           tsuki rollback            Atomically roll back overlays/current to previous version\n  \
+           tsuki status              Show active overlay, history, skills count & waking idle time\n  \
+           tsuki schedule [CMD]      install | uninstall | status (Windows nightly Task Scheduler)\n  \
+           tsuki compare  --a A --b B  Paired bootstrap of two `collect` files (B - A)\n\n\
          Run `tsuki <subcommand> --help` for subcommand-specific options."
     );
 }
@@ -47,15 +75,23 @@ fn cmd_distill(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match k {
             "-h" | "--help" => {
                 eprintln!(
-                    "tsuki distill — Stream waking_logs newest-first & prune huge tool schemas\n\n\
+                    "tsuki distill — Stream waking_logs newest-first, link tool outcomes & self-distill skills\n\n\
                      Options:\n  \
                        --log-dir <DIR>         Waking logs directory (default: data/waking_logs)\n  \
                        --out <JSONL>           Output tasks JSONL (default: tasks/distilled_waking.jsonl)\n  \
                        --user <ID>             Filter to user folder (repeatable)\n  \
-                       --max-tasks <N>         Max distilled tasks (default: 24)\n  \
+                       --max-tasks <N>         Max distilled episodes (default: 24)\n  \
                        --max-chars <N>         Max trimmed prompt chars (default: 6000)\n  \
                        --max-tools <N>         Prune tool schemas to N relevant tools (default: 8)\n  \
-                       --no-expected-tool      Do not infer expected_tool from error recoveries"
+                       --no-successes          Skip verified clean-success tool episodes\n  \
+                       --no-expected-tool      Do not infer expected_tool from recoveries/successes\n  \
+                       --self-distill          Use local model to distill skills + hindsight notes\n  \
+                       --base-url <URL>        Model server URL for --self-distill (default: http://127.0.0.1:8001)\n  \
+                       --model <NAME>          Model name for --self-distill (default: inkling-2-mini)\n  \
+                       --api-key <KEY>         Optional Bearer API key\n  \
+                       --skills-dir <DIR>      Output skills directory (default: skills)\n  \
+                       --concurrency <N>       Parallel self-distill threads (default: 2)\n  \
+                       --keep-all              Do not drop episodes marked worth_keeping=false"
                 );
                 return Ok(());
             }
@@ -65,7 +101,18 @@ fn cmd_distill(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--max-tasks" => args.max_tasks = next_arg(raw, &mut i, k).parse()?,
             "--max-chars" => args.max_chars = next_arg(raw, &mut i, k).parse()?,
             "--max-tools" => args.max_tools = next_arg(raw, &mut i, k).parse()?,
+            "--no-successes" => args.include_successes = false,
             "--no-expected-tool" => args.infer_expected_tool = false,
+            "--self-distill" => args.self_distill = true,
+            "--base-url" => {
+                args.self_distill_cfg.base_url = next_arg(raw, &mut i, k);
+                args.self_distill = true;
+            }
+            "--model" => args.self_distill_cfg.model = next_arg(raw, &mut i, k),
+            "--api-key" => args.self_distill_cfg.api_key = Some(next_arg(raw, &mut i, k)),
+            "--skills-dir" => args.self_distill_cfg.skills_dir = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--concurrency" => args.self_distill_cfg.concurrency = next_arg(raw, &mut i, k).parse()?,
+            "--keep-all" => args.self_distill_cfg.drop_low_value = false,
             other => return Err(format!("Unknown distill option: {other}").into()),
         }
         i += 1;
@@ -92,7 +139,7 @@ fn cmd_collect(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --out <JSONL>           Output rollouts JSONL\n  \
                        --group-size, -G <N>    Rollouts per task (default: 4)\n  \
                        --concurrency <N>       Parallel worker threads (default: 2)\n  \
-                       --max-tokens <N>        Max completion tokens (default: 2048)\n  \
+                       --max-tokens <N>        Max completion tokens (default: 8192)\n  \
                        --temperature <F>       Sampling temperature (default: 0.7)\n  \
                        --top-p <F>             Top-p nucleus sampling (default: 0.95)\n  \
                        --timeout <SECS>        HTTP timeout seconds (default: 240)\n  \
@@ -142,7 +189,7 @@ fn cmd_eval(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --no-gate               Skip blind eval_gate suite\n  \
                        --out <JSON>            Save structured eval JSON\n  \
                        --concurrency <N>       Parallel worker threads (default: 2)\n  \
-                       --max-tokens <N>        Max completion tokens (default: 2048)\n  \
+                       --max-tokens <N>        Max completion tokens (default: 8192)\n  \
                        --limit <N>             Cap number of tasks per suite (0 = all)"
                 );
                 return Ok(());
@@ -169,6 +216,10 @@ fn default_dream_args() -> DreamArgs {
     DreamArgs {
         model_dir: PathBuf::from(r"c:\Users\raspb\git\smalltide\models\Inkling-2-Mini-Unbound-noloop-v2-cand"),
         rollouts_jsonl: PathBuf::from(r"c:\Users\raspb\git\smalltide\experiments\ns_roll\night1_rollouts_g8.jsonl"),
+        opsd_tasks_jsonl: None,
+        replay_opsd_jsonl: None,
+        hybrid_rlvr: false,
+        opsd_weight: 1.0,
         base_eval_json: PathBuf::from(r"c:\Users\raspb\git\smalltide\experiments\ns_roll\base_inkling_eval.json"),
         night1_tasks_jsonl: PathBuf::from(r"C:\Users\raspb\git\tsuki\tasks\night1_hard_coding_tool.jsonl"),
         out_overlay: PathBuf::from(r"C:\Users\raspb\git\tsuki\overlays\tsuki_rust_full48_night1\overlay.safetensors"),
@@ -178,7 +229,7 @@ fn default_dream_args() -> DreamArgs {
         r0_loop: 128,
         max_can_kl: 0.0007,
         entropy_alpha: 0.5,
-        max_seq_len: 2560,
+        max_seq_len: 4096,
         dense_fp8: false,
         coda_only: false,
         ab_bf16_vs_f32: false,
@@ -186,10 +237,16 @@ fn default_dream_args() -> DreamArgs {
         kl_floor_diag: false,
         routes: "auto".into(),
         route_ab: false,
-        coda_kl_cap: 0.2,
-        kl_floor_credit: 0.0,
+        coda_kl_cap: 1.0,
+        max_block_share: 1.0,
+        kl_floor_credit: 1.0,
         placebo_scale: 0.0,
         critic_kappa: 0.0,
+        relay: "all".into(),
+        relay_chunk: 256,
+        relay_check: 0,
+        relay_check_dirs: 32,
+        relay_check_layers: Vec::new(),
         nvfp4_slots: None,
         mxfp8_slots: None,
     }
@@ -208,10 +265,14 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "tsuki dream — Backprop-free RD-NS-ROLL + Fixed Method X -> SmallTide BF16 overlay\n\n\
                      Options:\n  \
                        --model-dir <DIR>       Inkling-2-Mini checkpoint dir\n  \
-                       --rollouts <JSONL>      Collected rollout groups JSONL\n  \
+                       --rollouts <JSONL>      Collected rollout groups JSONL (RLVR mode)\n  \
+                       --opsd-tasks <JSONL>    Self-distilled waking episodes JSONL (Hindsight OPSD mode)\n  \
+                       --replay-opsd <JSONL>   Prior-night experience replay OPSD JSONL\n  \
+                       --hybrid-rlvr           Combine BOTH --opsd-tasks and --rollouts in one Dream\n  \
+                       --opsd-weight <F>       Relative weight for OPSD episodes (default: 1.0)\n  \
                        --base-eval <JSON>      Base eval JSON (for held-out-clean Canary anchors)\n  \
                        --tasks <JSONL>         Task definitions JSONL matching base-eval\n  \
-                       --out-overlay <PATH>    Output SmallTide overlay.safetensors\n  \
+                       --out-overlay, --out <PATH>  Output SmallTide overlay.safetensors\n  \
                        --rank <N>              LoRA/Woodbury rank (default: 16)\n  \
                        --r0 <N>                Canary Null-Space rank (default: 64)\n  \
                        --max-can-kl <F>        Hard Canary k3-KL ceiling (default: 0.0007)\n  \
@@ -220,15 +281,22 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                                probes + KL guard (auto = frozen unless --coda-only)\n  \
                        --route-ab              Print the live-vs-frozen routing KL curve per deep block\n  \
                        --coda-kl-cap <F>       Max fraction of the KL budget Coda may take in full-layer\n  \
-                                               mode; the rest is reserved upstream (default: 0.2, 1 = off)\n  \
+                                               mode; the rest is reserved upstream (default: 0.15, 1 = off)\n  \
+                       --max-block-share <F>   Max KL share any single block may take (default: 0.35, anti-collapse)\n  \
                        --spine-first           Two phases: upstream layers first, then a small Coda\n  \
                                                re-fit on top using the --coda-kl-cap share of the budget\n  \
                        --kl-floor-credit <F>   Fraction of the measured re-roll floor NOT charged to\n  \
                                                --max-can-kl when upstream layers move (default: 0)\n  \
                        --export-placebo <F>    Also write <out>.placebo.safetensors at F x the step\n  \
+                       --relay <MODE>          off|upstream|all: Stage 2B targets from the Method-B relay\n  \
+                                               (per-layer dh) instead of the raw Coda pullback (default: all)\n  \
+                       --relay-chunk <N>       Prefill chunk / relay stash rows during Stage 2B (default: 256)\n  \
+                       --relay-check <N>       Finite-difference check of the relay on N trajectories, then exit\n  \
+                       --relay-check-dirs <K>  Random probes per layer for the check (default: 32)\n  \
+                       --relay-check-layers a,b,..  Logical layers (0..47) to check\n  \
                        --kl-floor-diag         Canary KL at exactly zero update, then exit\n  \
                        --entropy-alpha <F>     Soft fork weight `1 + alpha*H_t` (default: 0.5)\n  \
-                       --max-seq-len <N>       Max tokens per trajectory (default: 2560)\n  \
+                       --max-seq-len <N>       Max tokens per trajectory (default: 4096)\n  \
                        --nvfp4-slots <N>       Override NVFP4 VRAM expert slots\n  \
                        --mxfp8-slots <N>       Override MXFP8 VRAM expert slots"
                 );
@@ -236,9 +304,13 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--model-dir" => args.model_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--rollouts" => args.rollouts_jsonl = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--opsd-tasks" => args.opsd_tasks_jsonl = Some(PathBuf::from(next_arg(raw, &mut i, k))),
+            "--replay-opsd" => args.replay_opsd_jsonl = Some(PathBuf::from(next_arg(raw, &mut i, k))),
+            "--hybrid-rlvr" => args.hybrid_rlvr = true,
+            "--opsd-weight" => args.opsd_weight = next_arg(raw, &mut i, k).parse()?,
             "--base-eval" => args.base_eval_json = PathBuf::from(next_arg(raw, &mut i, k)),
             "--tasks" => args.night1_tasks_jsonl = PathBuf::from(next_arg(raw, &mut i, k)),
-            "--out-overlay" => args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--out-overlay" | "--out" => args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k)),
             "--init-overlay" => args.init_overlay = Some(PathBuf::from(next_arg(raw, &mut i, k))),
             "--rank" => args.rank = next_arg(raw, &mut i, k).parse()?,
             "--r0" => args.r0 = next_arg(raw, &mut i, k).parse()?,
@@ -250,9 +322,21 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--routes" => args.routes = next_arg(raw, &mut i, k),
             "--route-ab" => args.route_ab = true,
             "--coda-kl-cap" => args.coda_kl_cap = next_arg(raw, &mut i, k).parse()?,
+            "--max-block-share" => args.max_block_share = next_arg(raw, &mut i, k).parse()?,
             "--kl-floor-credit" => args.kl_floor_credit = next_arg(raw, &mut i, k).parse()?,
             "--export-placebo" => args.placebo_scale = next_arg(raw, &mut i, k).parse()?,
             "--critic-kappa" => args.critic_kappa = next_arg(raw, &mut i, k).parse()?,
+            "--relay" => args.relay = next_arg(raw, &mut i, k),
+            "--relay-chunk" => args.relay_chunk = next_arg(raw, &mut i, k).parse()?,
+            "--relay-check" => args.relay_check = next_arg(raw, &mut i, k).parse()?,
+            "--relay-check-dirs" => args.relay_check_dirs = next_arg(raw, &mut i, k).parse()?,
+            "--relay-check-layers" => {
+                args.relay_check_layers = next_arg(raw, &mut i, k)
+                    .split(',')
+                    .filter(|x| !x.trim().is_empty())
+                    .map(|x| x.trim().parse::<usize>())
+                    .collect::<Result<Vec<_>, _>>()?
+            }
             "--max-can-kl" => args.max_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--entropy-alpha" => args.entropy_alpha = next_arg(raw, &mut i, k).parse()?,
             "--max-seq-len" => args.max_seq_len = next_arg(raw, &mut i, k).parse()?,
@@ -263,7 +347,7 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
     if !spine_first {
-        return run_dream(&args);
+        return run_dream_auto(&args);
     }
     // Spine first, hands last: (A) update only the layers upstream of Coda with the bulk of the
     // KL budget, then (B) re-linearize on top of that update and let Coda make a small final
@@ -297,6 +381,8 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     phase_b.coda_kl_cap = 1.0;
     phase_b.route_ab = false;
     phase_b.placebo_scale = 0.0;
+    phase_b.relay = "off".into(); // phase B is Coda-only: the Coda keeps the raw pullback
+    phase_b.relay_check = 0;
     phase_b.init_overlay = Some(spine_out);
     phase_b.max_can_kl = total_kl * hand_share;
     phase_b.out_overlay = final_out;
@@ -307,11 +393,28 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut distill_args = DistillArgs::default();
     let mut collect_args = CollectArgs::default();
     let mut dream_args = default_dream_args();
+    // Flagship default for nightly `tsuki sleep`: Qwen4-35B-A3B-NVFP4 (auto-detects Inkling-2-Mini if --model-dir overrides!)
+    let qwen4_default = PathBuf::from(r"c:\Users\raspb\git\smalltide\models\Qwen4-35B-A3B-NVFP4");
+    if qwen4_default.exists() {
+        dream_args.model_dir = qwen4_default;
+        dream_args.out_overlay = PathBuf::from(r"C:\Users\raspb\git\tsuki\overlays\qwen4_nightly\overlay.safetensors");
+        dream_args.relay_chunk = 64;
+        dream_args.max_can_kl = 0.0015;
+        distill_args.self_distill_cfg.model = "qwen4-35b-a3b".into();
+        collect_args.model = "qwen4-35b-a3b".into();
+    }
     let mut seed_tasks: Vec<PathBuf> = vec![PathBuf::from(
         r"C:\Users\raspb\git\tsuki\tasks\night1_hard_coding_tool.jsonl",
     )];
     let mut use_distill = true;
+    distill_args.self_distill = true;
+    let mut opsd_mode = false;
+    let mut hybrid_mode = false;
+    let mut consolidate_skills = false;
+    let mut auto_promote = false;
+    let mut idle_mins = 0.0f64;
     let mut dry_run = false;
+    let replay_path = PathBuf::from(r"C:\Users\raspb\git\tsuki\data\replay_opsd.jsonl");
 
     let mut i = 0;
     while i < raw.len() {
@@ -319,29 +422,62 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match k {
             "-h" | "--help" => {
                 eprintln!(
-                    "tsuki sleep — Pure-Rust End-to-End Overnight Cycle (distill -> collect -> dream)\n\n\
+                    "tsuki sleep — Pure-Rust End-to-End Overnight Cycle (idle-check -> self-distill -> dream -> gate -> promote)\n\n\
                      Options:\n  \
                        --base-url <URL>        Live inference server URL (default: http://127.0.0.1:8001)\n  \
-                       --model-dir <DIR>       Inkling-2-Mini checkpoint dir\n  \
+                       --model <NAME>          Served model name for self-distill/collect (default: qwen4-35b-a3b)\n  \
+                       --model-dir <DIR>       Model checkpoint dir (default: Qwen4-35B-A3B-NVFP4; auto-detects Inkling/Qwen4)\n  \
                        --log-dir <DIR>         Waking logs dir (default: data/waking_logs)\n  \
-                       --max-dreams <N>        Max distilled waking tasks (default: 16)\n  \
+                       --max-dreams <N>        Max distilled waking episodes (default: 24)\n  \
+                       --max-can-kl <F>        Hard Canary KL budget (default: 0.0015 for Qwen4)\n  \
                        --seed-tasks <JSONL>    Seed RLVR tasks JSONL (repeatable)\n  \
+                       --opsd                  Dream directly via Hindsight OPSD on self-distilled waking logs\n  \
+                       --hybrid                Combine BOTH waking OPSD and RLVR rollouts in one Dream\n  \
+                       --consolidate-skills    Run local model skill consolidation + refresh Quick Dream prompt\n  \
+                       --idle-mins <N>         Abort cleanly if waking_logs had activity within N minutes (default: 0)\n  \
+                       --auto-promote          Run Eval Gate, archive version, write morning report & promote\n  \
                        --no-distill            Skip waking_logs distillation (use seed tasks only)\n  \
+                       --no-self-distill       Skip model self-distillation during distill\n  \
+                       --skills-dir <DIR>      Output skills dir (default: skills)\n  \
                        --group-size, -G <N>    Rollouts per task (default: 4)\n  \
                        --concurrency <N>       Parallel rollout threads (default: 2)\n  \
-                       --out-overlay <PATH>    Output overlay.safetensors\n  \
+                       --out-overlay <PATH>    Output candidate overlay.safetensors\n  \
                        --dry-run               Distill only and print plan without running GPU"
                 );
                 return Ok(());
             }
-            "--base-url" => collect_args.base_url = next_arg(raw, &mut i, k),
+            "--base-url" => {
+                let u = next_arg(raw, &mut i, k);
+                collect_args.base_url = u.clone();
+                distill_args.self_distill_cfg.base_url = u;
+            }
+            "--model" => {
+                let m = next_arg(raw, &mut i, k);
+                collect_args.model = m.clone();
+                distill_args.self_distill_cfg.model = m;
+            }
             "--model-dir" => dream_args.model_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--log-dir" => distill_args.waking_log_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--max-dreams" => distill_args.max_tasks = next_arg(raw, &mut i, k).parse()?,
+            "--max-can-kl" => dream_args.max_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--seed-tasks" => seed_tasks.push(PathBuf::from(next_arg(raw, &mut i, k))),
+            "--opsd" => opsd_mode = true,
+            "--hybrid" => {
+                opsd_mode = true;
+                hybrid_mode = true;
+            }
+            "--consolidate-skills" => consolidate_skills = true,
+            "--idle-mins" => idle_mins = next_arg(raw, &mut i, k).parse()?,
+            "--auto-promote" => auto_promote = true,
             "--no-distill" => use_distill = false,
+            "--no-self-distill" => distill_args.self_distill = false,
+            "--skills-dir" => distill_args.self_distill_cfg.skills_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--group-size" | "-G" => collect_args.group_size = next_arg(raw, &mut i, k).parse()?,
-            "--concurrency" => collect_args.concurrency = next_arg(raw, &mut i, k).parse()?,
+            "--concurrency" => {
+                let c: usize = next_arg(raw, &mut i, k).parse()?;
+                collect_args.concurrency = c;
+                distill_args.self_distill_cfg.concurrency = c;
+            }
             "--out-overlay" => dream_args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k)),
             "--dry-run" => dry_run = true,
             other => return Err(format!("Unknown sleep option: {other}").into()),
@@ -349,20 +485,75 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
+    // Idle guard: never compete with an active daytime user session!
+    if !is_idle_enough(&distill_args.waking_log_dir, idle_mins) {
+        let cur_idle = waking_idle_minutes(&distill_args.waking_log_dir).unwrap_or(0.0);
+        println!(
+            "[tsuki-sleep] User active (last waking log {:.1} min ago < idle threshold {:.0} min). Skipping dream safely.",
+            cur_idle, idle_mins
+        );
+        return Ok(());
+    }
+
+    // Automatically chain onto currently promoted overlay if one exists
+    let gate_cfg = GateConfig {
+        skills_dir: distill_args.self_distill_cfg.skills_dir.clone(),
+        ..Default::default()
+    };
+    if dream_args.init_overlay.is_none() {
+        if let Some(cur_ov) = current_active_overlay(&gate_cfg.overlays_root) {
+            println!("[tsuki-sleep] Chaining onto active overlay: {}", cur_ov.display());
+            dream_args.init_overlay = Some(cur_ov);
+        }
+    }
+
     let mut task_files = Vec::new();
     if use_distill {
         let n = run_distill(&distill_args)?;
         if n > 0 {
             task_files.push(distill_args.out_jsonl.clone());
+            let rep_n = update_replay_pool(&distill_args.out_jsonl, &replay_path, 32)?;
+            println!("[tsuki-sleep] Updated experience replay pool ({rep_n} verified episodes)");
+        }
+        if consolidate_skills && distill_args.self_distill {
+            let _ = run_consolidate_skills(&distill_args.self_distill_cfg, 12);
         }
     }
+    if opsd_mode && !hybrid_mode {
+        dream_args.opsd_tasks_jsonl = Some(distill_args.out_jsonl.clone());
+        if replay_path.exists() {
+            dream_args.replay_opsd_jsonl = Some(replay_path.clone());
+        }
+        if dry_run {
+            println!(
+                "[tsuki-sleep] dry-run complete (OPSD mode) | opsd_tasks={} | out_overlay={}",
+                distill_args.out_jsonl.display(),
+                dream_args.out_overlay.display()
+            );
+            return Ok(());
+        }
+        run_dream_auto(&dream_args)?;
+        if auto_promote {
+            promote_candidate(&dream_args.out_overlay, None, None, None, &gate_cfg)?;
+        }
+        return Ok(());
+    }
+
     task_files.extend(seed_tasks);
     collect_args.tasks_files = task_files;
     dream_args.rollouts_jsonl = collect_args.out_jsonl.clone();
+    if hybrid_mode {
+        dream_args.opsd_tasks_jsonl = Some(distill_args.out_jsonl.clone());
+        if replay_path.exists() {
+            dream_args.replay_opsd_jsonl = Some(replay_path.clone());
+        }
+        dream_args.hybrid_rlvr = true;
+    }
 
     if dry_run {
         println!(
-            "[tsuki-sleep] dry-run complete | task_files={:?} | G={} | out_overlay={}",
+            "[tsuki-sleep] dry-run complete (hybrid={}) | task_files={:?} | G={} | out_overlay={}",
+            hybrid_mode,
             collect_args.tasks_files,
             collect_args.group_size,
             dream_args.out_overlay.display()
@@ -371,8 +562,135 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     run_collect(&collect_args)?;
-    run_dream(&dream_args)?;
+    run_dream_auto(&dream_args)?;
+    if auto_promote {
+        promote_candidate(&dream_args.out_overlay, None, None, None, &gate_cfg)?;
+    }
     Ok(())
+}
+
+fn cmd_skills(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = raw.first().map(|s| s.as_str()).unwrap_or("show");
+    let mut cfg = SelfDistillConfig::default();
+    let mut max_skills = 12usize;
+    let mut i = if raw.is_empty() || raw[0].starts_with('-') { 0 } else { 1 };
+    while i < raw.len() {
+        let k = raw[i].as_str();
+        match k {
+            "-h" | "--help" => {
+                eprintln!(
+                    "tsuki skills — Manage self-distilled skills & Quick Dream prompt sheet\n\n\
+                     Subcommands:\n  \
+                       tsuki skills show         [--skills-dir <DIR>]\n  \
+                       tsuki skills consolidate  [--base-url <URL>] [--max-skills <N>] [--skills-dir <DIR>]"
+                );
+                return Ok(());
+            }
+            "--skills-dir" => cfg.skills_dir = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--base-url" => cfg.base_url = next_arg(raw, &mut i, k),
+            "--model" => cfg.model = next_arg(raw, &mut i, k),
+            "--api-key" => cfg.api_key = Some(next_arg(raw, &mut i, k)),
+            "--max-skills" => max_skills = next_arg(raw, &mut i, k).parse()?,
+            other => return Err(format!("Unknown skills option: {other}").into()),
+        }
+        i += 1;
+    }
+    match sub {
+        "consolidate" => {
+            run_consolidate_skills(&cfg, max_skills)?;
+        }
+        _ => {
+            print_skills_status(&cfg.skills_dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_promote(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if raw.is_empty() || raw[0] == "-h" || raw[0] == "--help" {
+        eprintln!(
+            "tsuki promote <OVERLAY.safetensors> [OPTIONS]\n\n\
+             Options:\n  \
+               --summary <JSON>          Dream summary JSON (auto-discovered beside overlay if omitted)\n  \
+               --base-eval-jsonl <FILE>  Baseline held-out `collect` JSONL for regression gate\n  \
+               --cand-eval-jsonl <FILE>  Candidate held-out `collect` JSONL for regression gate\n  \
+               --max-regression <F>      Max tolerated held-out drop (default: 0.005)\n  \
+               --force                   Promote even if Eval Gate fails\n  \
+               --note <TEXT>             Optional note saved in manifest & morning report"
+        );
+        return Ok(());
+    }
+    let overlay_path = PathBuf::from(&raw[0]);
+    let mut cfg = GateConfig::default();
+    let mut summary: Option<PathBuf> = None;
+    let mut base_eval: Option<PathBuf> = None;
+    let mut cand_eval: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < raw.len() {
+        let k = raw[i].as_str();
+        match k {
+            "--summary" => summary = Some(PathBuf::from(next_arg(raw, &mut i, k))),
+            "--base-eval-jsonl" => base_eval = Some(PathBuf::from(next_arg(raw, &mut i, k))),
+            "--cand-eval-jsonl" => cand_eval = Some(PathBuf::from(next_arg(raw, &mut i, k))),
+            "--max-regression" => cfg.max_regression = next_arg(raw, &mut i, k).parse()?,
+            "--force" => cfg.force = true,
+            "--note" => cfg.note = next_arg(raw, &mut i, k),
+            "--overlays-root" => cfg.overlays_root = PathBuf::from(next_arg(raw, &mut i, k)),
+            other => return Err(format!("Unknown promote option: {other}").into()),
+        }
+        i += 1;
+    }
+    promote_candidate(
+        &overlay_path,
+        summary.as_deref(),
+        base_eval.as_deref(),
+        cand_eval.as_deref(),
+        &cfg,
+    )?;
+    Ok(())
+}
+
+fn cmd_schedule(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = raw.first().map(|s| s.as_str()).unwrap_or("status");
+    let mut args = ScheduleInstallArgs::default();
+    let mut i = if raw.is_empty() || raw[0].starts_with('-') { 0 } else { 1 };
+    while i < raw.len() {
+        let k = raw[i].as_str();
+        match k {
+            "-h" | "--help" => {
+                eprintln!(
+                    "tsuki schedule — Manage Windows nightly Task Scheduler & idle guard\n\n\
+                     Subcommands:\n  \
+                       tsuki schedule install   [--time 02:30] [--idle-mins 20] [--base-url <URL>] [--print-only]\n  \
+                       tsuki schedule uninstall [--task-name TsukiNightlyDream]\n  \
+                       tsuki schedule status"
+                );
+                return Ok(());
+            }
+            "--task-name" => args.task_name = next_arg(raw, &mut i, k),
+            "--time" => args.time_hhmm = next_arg(raw, &mut i, k),
+            "--idle-mins" => args.idle_mins = next_arg(raw, &mut i, k).parse()?,
+            "--base-url" => args.base_url = next_arg(raw, &mut i, k),
+            "--model" => args.model = next_arg(raw, &mut i, k),
+            "--model-dir" => args.model_dir = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--rlvr" => args.opsd = false,
+            "--print-only" => args.print_only = true,
+            other => return Err(format!("Unknown schedule option: {other}").into()),
+        }
+        i += 1;
+    }
+    match sub {
+        "install" => install_windows_schedule(&args),
+        "uninstall" => uninstall_windows_schedule(&args.task_name),
+        _ => {
+            let d = DistillArgs::default();
+            match waking_idle_minutes(&d.waking_log_dir) {
+                Some(m) => println!("[tsuki-schedule] Waking logs idle for {:.1} min ({})", m, d.waking_log_dir.display()),
+                None => println!("[tsuki-schedule] No waking logs found in {}", d.waking_log_dir.display()),
+            }
+            Ok(())
+        }
+    }
 }
 
 fn main() {
@@ -383,9 +701,18 @@ fn main() {
     }
     let res = match raw[0].as_str() {
         "distill" => cmd_distill(&raw[1..]),
+        "skills" => cmd_skills(&raw[1..]),
         "collect" => cmd_collect(&raw[1..]),
         "eval" => cmd_eval(&raw[1..]),
         "dream" => cmd_dream(&raw[1..]),
+        "promote" => cmd_promote(&raw[1..]),
+        "rollback" => rollback_overlay(&GateConfig::default().overlays_root),
+        "status" => {
+            let g = GateConfig::default();
+            let d = DistillArgs::default();
+            print_store_status(&g.overlays_root, &g.skills_dir, &d.waking_log_dir)
+        }
+        "schedule" => cmd_schedule(&raw[1..]),
         "probe-loop" => {
             let mut a = ProbeLoopArgs::default();
             let mut i = 1;

@@ -15,7 +15,9 @@ use crate::overlay::{
     apply_lowrank_to_bf16, apply_lowrank_to_f32, load_overlay_safetensors,
     save_overlay_safetensors, stack_with_prev_overlay, LowRankAdapter, TargetRole,
 };
-use crate::pullback::{compute_pullback_from_gpu_top64, HostUnembedBf16};
+use crate::pullback::{
+    compute_distill_pullback_from_gpu_top64, compute_pullback_from_gpu_top64, HostUnembedBf16,
+};
 use serde_json::Value;
 use smalltide_backend_cuda::CudaBackend;
 use smalltide_core::{ComputeBackend, DeviceBuf, Inkling2Config, TideConfig};
@@ -25,8 +27,8 @@ use smalltide_io::stide_pack::StidePackReader;
 use smalltide_io::tokenizer::BpeTokenizer;
 use smalltide_model_inkling2::dream_tap::{
     alloc_and_upload_f32, download_f32_from_device, upload_f32_to_device, CodaBoundarySnapshot,
-    DreamTapConfig, GpuLoraMatrix, GpuLoraSideBranch, GpuStreamContext, GpuStreamOp, GpuTargetSlot,
-    RouteTrace,
+    DreamInject, DreamTapConfig, GpuLoraMatrix, GpuLoraSideBranch, GpuStreamContext, GpuStreamOp,
+    GpuTargetSlot, RouteTrace,
 };
 use smalltide_model_inkling2::engine::Inkling2Engine;
 use smalltide_model_inkling2::weights::Inkling2DenseGpu;
@@ -41,6 +43,15 @@ use std::time::Instant;
 pub struct DreamArgs {
     pub model_dir: PathBuf,
     pub rollouts_jsonl: PathBuf,
+    /// Optional self-distilled waking episodes JSONL (`tasks/distilled_waking.jsonl`) with
+    /// `observed_response` + `hindsight_note` for Hindsight On-Policy Self-Distillation (OPSD).
+    pub opsd_tasks_jsonl: Option<PathBuf>,
+    /// Optional experience-replay OPSD JSONL from prior nights (verified successes/recoveries).
+    pub replay_opsd_jsonl: Option<PathBuf>,
+    /// When true AND `--opsd-tasks` is set, combine BOTH OPSD and RLVR rollouts in one unified Dream!
+    pub hybrid_rlvr: bool,
+    /// Relative gradient scale for OPSD sequences when mixing with RLVR (default 1.0).
+    pub opsd_weight: f32,
     pub base_eval_json: PathBuf,
     pub night1_tasks_jsonl: PathBuf,
     pub out_overlay: PathBuf,
@@ -62,6 +73,8 @@ pub struct DreamArgs {
     /// Full-layer mode: Coda (L18..L23) may take at most this fraction of the KL budget; the rest
     /// is reserved for the layers upstream of Coda. 1.0 = no cap (pure gain-per-KL allocation).
     pub coda_kl_cap: f32,
+    /// Per-block anti-collapse KL share ceiling (default 0.35): prevents any single block from taking 90-100%.
+    pub max_block_share: f32,
     /// Fraction (0..1) of the measured re-roll floor that is NOT charged against `max_can_kl`
     /// when layers upstream of Coda are updated. 0 = strict (floor counts in full).
     pub kl_floor_credit: f32,
@@ -69,6 +82,18 @@ pub struct DreamArgs {
     /// step (a pure re-roll control for serve-time evals).
     pub placebo_scale: f32,
     pub critic_kappa: f32,
+    /// Stage 2B target gradients: `off` = the raw Coda pullback `dh_coda` for every layer,
+    /// `upstream` = Method-B relayed per-layer `dh` for the layers upstream of Coda (Coda keeps
+    /// `dh_coda`), `all` = relayed `dh` everywhere.
+    pub relay: String,
+    /// Prefill chunk (and relay stash capacity, rows) used while Stage 2B relays.
+    pub relay_chunk: usize,
+    /// > 0: finite-difference check of the relay on this many trajectories after Stage 1, then exit.
+    pub relay_check: usize,
+    /// Random probe directions per layer for the gradient-norm estimate of `--relay-check`.
+    pub relay_check_dirs: usize,
+    /// Logical layers (0..47) checked by `--relay-check` (empty = a default spread).
+    pub relay_check_layers: Vec<usize>,
     pub nvfp4_slots: Option<usize>,
     pub mxfp8_slots: Option<usize>,
 }
@@ -76,17 +101,26 @@ pub struct DreamArgs {
 struct PreparedSeq {
     task_id: String,
     group_idx: usize,
+    is_opsd: bool,
     is_tool: bool,
     passed: bool,
     r_eff: f32,
     group_mu: f32,
     ids: Vec<u32>,
     p_len: usize,
+    /// Optional Hindsight Teacher sequence (OPSD mode): `[teacher_prompt_ids..., same_resp_ids...]`.
+    teacher_ids: Vec<u32>,
+    teacher_p_len: usize,
+    /// Cached teacher Top-64 distribution & base per-token `KL(q_teacher || p_base)` (calibration seqs only).
+    teacher_top_ids: Vec<u32>,
+    teacher_top_probs: Vec<f32>,
+    base_teacher_kl: Vec<f32>,
     adv: f32,
     logps: Vec<f32>,
     weights: Vec<f32>,
-    token_advs: Vec<f32>, // [rows] token-level A_{i,t} (equals scalar adv when critic_kappa == 0)
+    token_advs: Vec<f32>, // [rows] token-level A_{i,t} (equals scalar adv when critic_kappa == 0; opsd_weight in OPSD)
     dh_coda: Vec<f32>,    // [rows * H] computed at adv=1.0; scaled per-row by token_advs at Stage 2B!
+    dh_fin: Vec<f32>,     // [rows * H] gradient at the final mix output (relay seed; empty when --relay off)
 }
 
 struct PhysLayerMeta {
@@ -237,6 +271,160 @@ fn compute_top64_forward_kl(
         kl_tot += row_kl.max(0.0);
     }
     kl_tot / (rows as f64)
+}
+
+/// Per-token exact Top-64 Forward KL `KL(q_ref || p_cur)` for OPSD calibration & Stage 3/4 KL reduction.
+fn compute_top64_forward_kl_per_token(
+    ref_ids: &[u32],
+    ref_probs: &[f32],
+    cur_ids: &[u32],
+    cur_probs: &[f32],
+    rows: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows];
+    for r in 0..rows {
+        let base = r * 64;
+        let r_i = &ref_ids[base..base + 64];
+        let r_p = &ref_probs[base..base + 64];
+        let c_i = &cur_ids[base..base + 64];
+        let c_p = &cur_probs[base..base + 64];
+
+        let mut s_ref = 0.0f64;
+        let mut s_cur = 0.0f64;
+        let mut min_cur_p = 1.0f64;
+        for k in 0..64 {
+            if c_i[k] == u32::MAX {
+                break;
+            }
+            let p = c_p[k] as f64;
+            s_cur += p;
+            if p > 0.0 && p < min_cur_p {
+                min_cur_p = p;
+            }
+        }
+        let p_floor = ((1.0 - s_cur).max(1e-7)).min(min_cur_p.max(1e-7));
+        let mut row_kl = 0.0f64;
+        for k in 0..64 {
+            let vid = r_i[k];
+            if vid == u32::MAX {
+                break;
+            }
+            let p0 = r_p[k] as f64;
+            if p0 <= 1e-12 {
+                continue;
+            }
+            s_ref += p0;
+            let mut pc = p_floor;
+            for j in 0..64 {
+                if c_i[j] == u32::MAX {
+                    break;
+                }
+                if c_i[j] == vid {
+                    pc = (c_p[j] as f64).max(1e-9);
+                    break;
+                }
+            }
+            row_kl += p0 * (p0 / pc).ln();
+        }
+        let t0 = (1.0 - s_ref).max(1e-9);
+        let tc = (1.0 - s_cur).max(1e-9);
+        if t0 > 1e-6 {
+            row_kl += t0 * (t0 / tc).ln();
+        }
+        out[r] = row_kl.max(0.0) as f32;
+    }
+    out
+}
+
+/// Filters tool schemas down to only tools referenced in `observed_tools` / `expected_tool` / `tcs`
+/// so long waking episodes never overflow `max_seq_len` just because of distractor schemas.
+fn filter_essential_tools(tools: &[Value], ep: &Value, tcs: &[Value]) -> Vec<Value> {
+    let mut keep = std::collections::HashSet::<String>::new();
+    if let Some(et) = ep.get("expected_tool").and_then(|v| v.as_str()) {
+        keep.insert(et.to_string());
+    }
+    if let Some(arr) = ep.get("observed_tools").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                keep.insert(s.to_string());
+            }
+        }
+    }
+    for tc in tcs {
+        if let Some(n) = tc
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+        {
+            keep.insert(n.to_string());
+        }
+    }
+    let filtered: Vec<Value> = tools
+        .iter()
+        .filter(|t| {
+            let f = t.get("function").filter(|v| v.is_object()).unwrap_or(t);
+            f.get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| keep.contains(n))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        tools.iter().take(2).cloned().collect()
+    } else {
+        filtered
+    }
+}
+
+/// Drops the oldest non-system message while keeping system + latest user/tool turns.
+fn drop_oldest_non_system(msgs: &mut Vec<Value>) -> bool {
+    let start = if msgs
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(|v| v.as_str())
+        == Some("system")
+    {
+        1
+    } else {
+        0
+    };
+    if msgs.len() <= start + 1 {
+        return false;
+    }
+    msgs.remove(start);
+    while msgs.len() > start + 1
+        && msgs[start].get("role").and_then(|v| v.as_str()) == Some("tool")
+    {
+        msgs.remove(start);
+    }
+    true
+}
+
+/// Injects concise hindsight guidance & distilled skill rules into the teacher's system prompt.
+fn inject_hindsight_into_messages(msgs: &[Value], hindsight_block: &str) -> Vec<Value> {
+    let mut out = msgs.to_vec();
+    if let Some(first) = out.first_mut() {
+        if first.get("role").and_then(|v| v.as_str()) == Some("system") {
+            let orig = first
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let merged = format!("{orig}\n\n{hindsight_block}");
+            if let Some(obj) = first.as_object_mut() {
+                obj.insert("content".into(), Value::String(merged));
+            }
+            return out;
+        }
+    }
+    out.insert(
+        0,
+        serde_json::json!({
+            "role": "system",
+            "content": hindsight_block,
+        }),
+    );
+    out
 }
 
 /// Exact ROC-AUC for binary labels `y` and continuous predictions `scores`.
@@ -433,6 +621,21 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         "auto" => !args.coda_only,
         other => return Err(format!("--routes must be auto|frozen|live, got '{other}'").into()),
     };
+    let relay_mode = if args.coda_only && args.relay == "all" {
+        "off"
+    } else {
+        args.relay.as_str()
+    };
+    let relay_on = match relay_mode {
+        "off" => false,
+        "upstream" | "all" => true,
+        other => return Err(format!("--relay must be off|upstream|all, got '{other}'").into()),
+    };
+    if (relay_on || args.relay_check > 0) && args.coda_only {
+        return Err("--relay / --relay-check need the full-layer mode (not --coda-only)".into());
+    }
+    let relay_all = relay_mode == "all";
+    let want_dh_fin = relay_on || args.relay_check > 0;
     println!(
         "=== tsuki v1.0 (Pure Rust + CUDA Streaming + Dr. GRPO + SVD-64 + KL-TRPO QP + {} routes) — {mode_label} ===",
         if frozen_routes { "frozen" } else { "live" }
@@ -547,7 +750,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             key: format!("model.llm.layers.{ip}.attn.gate_attn.weight"),
         });
 
-        if ip >= coda_start {
+        // Zero Coda target privilege: in full-layer mode, ALL 24 physical layers get the EXACT
+        // same symmetric (`wo_ud`, `gate_attn`) targets. Router targets are only attached in `--coda-only` ablation.
+        if args.coda_only && ip >= coda_start {
             phys_target_indices[ip].push(targets.len());
             targets.push(TargetSpec {
                 ip,
@@ -569,11 +774,199 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         .max()
         .unwrap_or(136);
 
-    // 2. Load variance-bearing Dream rollouts
+    // 2. Load Dream trajectories: supports Pure RLVR, Pure OPSD (`--opsd-tasks`), and Hybrid OPSD+RLVR (`--hybrid-rlvr`)
+    //    plus optional Experience Replay (`--replay-opsd`)!
+    let has_opsd = args.opsd_tasks_jsonl.is_some() || args.replay_opsd_jsonl.is_some();
+    let load_rlvr = !has_opsd || args.hybrid_rlvr;
     let mut dream_seqs: Vec<PreparedSeq> = Vec::new();
     let mut used_groups = 0usize;
     let mut unique_dream_tokens = 0usize;
-    {
+    let mut opsd_loaded = 0usize;
+    let mut opsd_autofitted = 0usize;
+
+    let mut opsd_files: Vec<PathBuf> = Vec::new();
+    if let Some(ref p) = args.opsd_tasks_jsonl {
+        opsd_files.push(p.clone());
+    }
+    if let Some(ref p) = args.replay_opsd_jsonl {
+        if p.exists() {
+            opsd_files.push(p.clone());
+        }
+    }
+
+    for opsd_path in &opsd_files {
+        let f = File::open(opsd_path)?;
+        for line in BufReader::new(f).lines() {
+            let s = line?;
+            if s.trim().is_empty() {
+                continue;
+            }
+            let ep: Value = serde_json::from_str(&s)?;
+            let Some(obs) = ep.get("observed_response").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            let ep_kind = ep
+                .get("episode_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("waking");
+            let hindsight_note = ep
+                .get("hindsight_note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let skill_rule = ep
+                .get("distilled_skill")
+                .and_then(|v| v.get("skill_rule"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let skill_avoid = ep
+                .get("distilled_skill")
+                .and_then(|v| v.get("avoid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if hindsight_note.is_empty() && skill_rule.is_empty() {
+                continue;
+            }
+            // Clean domain-only guidance (use crisp `skill_rule` + `avoid` directly; only fall back
+            // to `hindsight_note` when `skill_rule` is empty, avoiding meta-chatter like "Your call used...")
+            let mut h_block = String::from("Domain guidance for this request:");
+            if !skill_rule.is_empty() {
+                h_block.push_str(&format!("\n- Rule: {skill_rule}"));
+                if !skill_avoid.is_empty() {
+                    h_block.push_str(&format!("\n- Avoid: {skill_avoid}"));
+                }
+            } else {
+                if !hindsight_note.is_empty() {
+                    h_block.push_str(&format!("\n- Rule: {hindsight_note}"));
+                }
+                if !skill_avoid.is_empty() {
+                    h_block.push_str(&format!("\n- Avoid: {skill_avoid}"));
+                }
+            }
+
+            let mut msgs = ep
+                .get("messages")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut tools = ep
+                .get("tools")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let rc = obs
+                .get("reasoning_content")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let ct = obs.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            let tcs = obs
+                .get("tool_calls")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if rc.is_empty() && ct.is_empty() && tcs.is_empty() {
+                continue;
+            }
+
+            // Auto-fit long waking prompts so real episodes never silently drop on tool-schema bloat!
+            let encode_pair = |m: &[Value], tls: &[Value]| -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+                let (s_p_str, s_full_str) = render_prompt_and_full(m, tls, rc, ct, &tcs);
+                let s_p = tok.encode(&s_p_str);
+                let s_full = tok.encode(&s_full_str);
+                let t_msgs = inject_hindsight_into_messages(m, &h_block);
+                let (t_p_str, _) = render_prompt_and_full(&t_msgs, tls, "", "", &[]);
+                let t_p = tok.encode(&t_p_str);
+                (s_p, s_full, t_p)
+            };
+
+            let (mut s_p_ids, mut s_full_raw, mut t_p_ids) = encode_pair(&msgs, &tools);
+            let mut did_fit = false;
+            if s_p_ids.len().max(t_p_ids.len()) + 64 >= args.max_seq_len && tools.len() > 2 {
+                tools = filter_essential_tools(&tools, &ep, &tcs);
+                let (a, b, c) = encode_pair(&msgs, &tools);
+                s_p_ids = a;
+                s_full_raw = b;
+                t_p_ids = c;
+                did_fit = true;
+            }
+            while s_p_ids.len().max(t_p_ids.len()) + 64 >= args.max_seq_len {
+                if !drop_oldest_non_system(&mut msgs) {
+                    break;
+                }
+                let (a, b, c) = encode_pair(&msgs, &tools);
+                s_p_ids = a;
+                s_full_raw = b;
+                t_p_ids = c;
+                did_fit = true;
+            }
+
+            if s_full_raw.len() <= s_p_ids.len() + 8 {
+                continue;
+            }
+            let resp_ids_all = &s_full_raw[s_p_ids.len()..];
+            let max_prompt = s_p_ids.len().max(t_p_ids.len());
+            if max_prompt + 16 >= args.max_seq_len {
+                continue;
+            }
+            let keep_resp = resp_ids_all.len().min(args.max_seq_len - max_prompt);
+            if keep_resp < 8 {
+                continue;
+            }
+            if did_fit {
+                opsd_autofitted += 1;
+            }
+            let mut s_ids = s_p_ids.clone();
+            s_ids.extend_from_slice(&resp_ids_all[..keep_resp]);
+            let mut t_ids = t_p_ids.clone();
+            t_ids.extend_from_slice(&resp_ids_all[..keep_resp]);
+
+            let task_id = ep
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("opsd_ep")
+                .to_string();
+            let cur_group_idx = used_groups;
+            used_groups += 1;
+            opsd_loaded += 1;
+            unique_dream_tokens += s_ids.len();
+            dream_seqs.push(PreparedSeq {
+                ids: s_ids,
+                p_len: s_p_ids.len(),
+                teacher_ids: t_ids,
+                teacher_p_len: t_p_ids.len(),
+                teacher_top_ids: Vec::new(),
+                teacher_top_probs: Vec::new(),
+                base_teacher_kl: Vec::new(),
+                task_id,
+                group_idx: cur_group_idx,
+                is_opsd: true,
+                is_tool: !tools.is_empty(),
+                passed: ep_kind != "tool_failure" && ep_kind != "loop_retry_abort",
+                r_eff: 1.0,
+                group_mu: 0.0,
+                adv: args.opsd_weight,
+                token_advs: Vec::new(),
+                logps: Vec::new(),
+                weights: Vec::new(),
+                dh_coda: Vec::new(),
+                dh_fin: Vec::new(),
+            });
+        }
+    }
+    if has_opsd {
+        println!(
+            "[tsuki-OPSD] Loaded {} self-distilled hindsight episodes (auto-fitted={}, {} student tok) from {} file(s)",
+            opsd_loaded,
+            opsd_autofitted,
+            unique_dream_tokens,
+            opsd_files.len()
+        );
+    }
+
+    let mut rlvr_loaded = 0usize;
+    if load_rlvr {
         let f = File::open(&args.rollouts_jsonl)?;
         for line in BufReader::new(f).lines() {
             let s = line?;
@@ -596,9 +989,6 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             if raw_rews.is_empty() || n_pass == 0 {
                 continue;
             }
-            // Binary-anchored reward: r_eff = 0.5 * passed + 0.5 * raw_r
-            // Fixes near-pass partial credit (e.g. arg error raw_r=0.917 vs pass=1.0)
-            // so pass/fail separation is always >= 0.50!
             let rews: Vec<f64> = raw_rews
                 .iter()
                 .zip(passes.iter())
@@ -622,8 +1012,6 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             let tools = grp.get("tools").and_then(|x| x.as_array()).cloned().unwrap_or_default();
             let is_tool = !tools.is_empty();
             for ((samp, &r), &passed) in samples.iter().zip(rews.iter()).zip(passes.iter()) {
-                // Exact Dr. GRPO advantage: `r_eff - mu` — NO `|adv| < 0.05` filter!
-                // Dropping small-|adv| rows broke zero-mean centering and inverted imbalanced groups (e.g. 6/8 vs 2/8).
                 let adv = (r - mu) as f32;
                 let rc = samp.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
                 let ct = samp.get("content").and_then(|x| x.as_str()).unwrap_or("");
@@ -642,11 +1030,18 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 unique_dream_tokens += full_ids.len();
+                rlvr_loaded += 1;
                 dream_seqs.push(PreparedSeq {
                     ids: full_ids,
                     p_len: p_ids.len(),
+                    teacher_ids: Vec::new(),
+                    teacher_p_len: 0,
+                    teacher_top_ids: Vec::new(),
+                    teacher_top_probs: Vec::new(),
+                    base_teacher_kl: Vec::new(),
                     task_id: task_id.clone(),
                     group_idx: cur_group_idx,
+                    is_opsd: false,
                     is_tool,
                     passed,
                     r_eff: r as f32,
@@ -656,12 +1051,28 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                     logps: Vec::new(),
                     weights: Vec::new(),
                     dh_coda: Vec::new(),
+                    dh_fin: Vec::new(),
                 });
             }
         }
     }
+    if has_opsd && rlvr_loaded > 0 {
+        println!(
+            "[tsuki-HYBRID] Combined {} OPSD episodes (weight={:.2}) + {} RLVR trajectories = {} total",
+            opsd_loaded,
+            args.opsd_weight,
+            rlvr_loaded,
+            dream_seqs.len()
+        );
+    }
+    let opsd_mode = has_opsd && rlvr_loaded == 0;
     if dream_seqs.is_empty() {
-        return Err("No variance-bearing dream trajectories found!".into());
+        return Err(if opsd_mode {
+            "No valid OPSD hindsight episodes found (need observed_response + hindsight_note/skill_rule)!"
+        } else {
+            "No variance-bearing dream trajectories found!"
+        }
+        .into());
     }
 
     // 3. Load held-out-clean Canary anchors
@@ -894,6 +1305,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         d_wo_f32,
         d_row_sw,
         d_dh_coda,
+        relay: None,
     };
 
     let rebuild_ctx_targets = |ctx: &mut GpuStreamContext,
@@ -912,6 +1324,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 TargetRole::WoUd => 0,
                 TargetRole::GateAttn => 1,
                 TargetRole::Router => 2,
+            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
+                TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
             };
             ctx.phys_targets[ts.ip].push(GpuTargetSlot {
                 role: role_u8,
@@ -1115,9 +1529,83 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     // STAGE 1 (FUSED): Single Pass = Pullback + On-GPU Null-Space Q_l + L17 Boundary Cache!
     // =========================================================================
     let t1 = Instant::now();
-    let cal_target = dream_seqs.len().min(20);
-    let cal_step = (dream_seqs.len() / cal_target.max(1)).max(1);
-    let cal_dream_idx: Vec<usize> = (0..dream_seqs.len()).step_by(cal_step).take(cal_target).collect();
+    // Exact zero-mean prompt-paired calibration set for Stage 3 & Stage 4:
+    // Previously `.step_by(N / 20)` picked unpaired single trajectories from different groups,
+    // breaking `sum(adv) == 0` centering in Stage 3 block gains and Stage 4 `tau` selection!
+    // Now pick `(best_pass, worst_fail)` pairs from up to 20 evenly strided groups (<= 40 seqs)
+    // with exact centered pair advantages `+-0.5 * (r_win - r_lose)` so `sum(adv) == 0` per prompt!
+    let mut cal_dream_idx: Vec<usize> = Vec::new();
+    let mut cal_dream_adv: Vec<f32> = Vec::new();
+    // 1. Add up to 16 (or 24 if pure OPSD) evenly strided OPSD episodes to calibration set
+    let opsd_indices: Vec<usize> = dream_seqs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_opsd)
+        .map(|(i, _)| i)
+        .collect();
+    if !opsd_indices.is_empty() {
+        let max_cal_opsd = if rlvr_loaded == 0 { 24usize } else { 12usize };
+        if opsd_indices.len() <= max_cal_opsd {
+            for &di in &opsd_indices {
+                cal_dream_idx.push(di);
+                cal_dream_adv.push(args.opsd_weight);
+            }
+        } else {
+            let n = opsd_indices.len();
+            for i in 0..max_cal_opsd {
+                let di = opsd_indices[(i * (n - 1)) / (max_cal_opsd - 1)];
+                cal_dream_idx.push(di);
+                cal_dream_adv.push(args.opsd_weight);
+            }
+        }
+    }
+    // 2. Add up to 20 (or 12 in hybrid) exact zero-mean RLVR prompt pairs to calibration set
+    if rlvr_loaded > 0 {
+        let mut groups_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (di, item) in dream_seqs.iter().enumerate() {
+            if !item.is_opsd {
+                groups_map.entry(item.group_idx).or_default().push(di);
+            }
+        }
+        let mut valid_pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for (_g, idxs) in &groups_map {
+            let mut best_i = None;
+            let mut best_r = f32::NEG_INFINITY;
+            let mut worst_i = None;
+            let mut worst_r = f32::INFINITY;
+            for &di in idxs {
+                let r = dream_seqs[di].r_eff;
+                if r > best_r {
+                    best_r = r;
+                    best_i = Some(di);
+                }
+                if r < worst_r {
+                    worst_r = r;
+                    worst_i = Some(di);
+                }
+            }
+            if let (Some(wi), Some(li)) = (best_i, worst_i) {
+                if wi != li && (best_r - worst_r) > 1e-4 {
+                    valid_pairs.push((wi, li, 0.5 * (best_r - worst_r)));
+                }
+            }
+        }
+        let max_pairs = if opsd_indices.is_empty() { 20usize } else { 12usize };
+        let chosen_pairs: Vec<(usize, usize, f32)> = if valid_pairs.len() <= max_pairs {
+            valid_pairs
+        } else {
+            let np = valid_pairs.len();
+            (0..max_pairs)
+                .map(|i| valid_pairs[(i * (np - 1)) / (max_pairs - 1)])
+                .collect()
+        };
+        for &(wi, li, ha) in &chosen_pairs {
+            cal_dream_idx.push(wi);
+            cal_dream_adv.push(ha);
+            cal_dream_idx.push(li);
+            cal_dream_adv.push(-ha);
+        }
+    }
     let mut is_cal_dream = vec![false; dream_seqs.len()];
     for &di in &cal_dream_idx {
         is_cal_dream[di] = true;
@@ -1157,8 +1645,38 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut critic_feats: Vec<Vec<f32>> = Vec::with_capacity(dream_seqs.len());
 
     let mut ent_sum = 0.0f32;
+    let mut opsd_kl_sum = 0.0f64;
+    let mut opsd_kl_cnt = 0usize;
     for (di, item) in dream_seqs.iter_mut().enumerate() {
         let seq_rows = item.ids.len() - item.p_len;
+        // For OPSD episodes: run Hindsight Teacher prefill FIRST using the EXACT SAME weights in memory (0 extra weight VRAM!)
+        let teacher_top_opt = if item.is_opsd {
+            engine.set_dream_route_record(false);
+            let t_cap = engine.prefill_with_dream_tap(
+                &item.teacher_ids,
+                DreamTapConfig {
+                    pos_start: item.teacher_p_len - 1,
+                    pos_end: item.teacher_ids.len() - 1,
+                    min_layer: 0,
+                    logical_layers: Vec::new(),
+                    capture_layers: false,
+                    capture_moe_tmp: false,
+                    moe_tmp_min_logical: coda_logical_base,
+                    pass_patch: None,
+                },
+            )?;
+            let t_tgts = &item.teacher_ids[item.teacher_p_len..];
+            let t_out = engine.unembed_logp_ent_top64_with_scratch(
+                &unembed_sc,
+                &t_cap.final_normed,
+                t_tgts,
+                true,
+            )?;
+            Some((t_out.logps, t_out.top_ids, t_out.top_probs))
+        } else {
+            None
+        };
+
         // Reserve the last column of g_host as 1.0f32 so GPU accumulates sum(x_null) ∝ mu_hat (MeJA Mean-Orth) for free!
         let mut g_host = vec![0.0f32; seq_rows * q_work_rank];
         for r in 0..seq_rows {
@@ -1189,53 +1707,144 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         let tgts = &item.ids[item.p_len..];
         let g_out = engine.unembed_logp_ent_top64_with_scratch(&unembed_sc, &cap.final_normed, tgts, true)?;
 
-        // Extract compact 132-dim Critic state features from already-on-host `cap.final_normed` & `g_out.entropies`
-        let sk_h = matmul_rm(&cap.final_normed, &critic_proj, rows, h, critic_sketch_dim);
-        let mut seq_f = vec![0.0f32; rows * critic_feat_dim];
-        let denom = (rows.saturating_sub(1)).max(1) as f32;
-        for r in 0..rows {
-            let srow = &sk_h[r * critic_sketch_dim..(r + 1) * critic_sketch_dim];
-            let norm = (srow.iter().map(|&v| v * v).sum::<f32>()).sqrt().max(1e-6);
-            let dst = &mut seq_f[r * critic_feat_dim..(r + 1) * critic_feat_dim];
-            for c in 0..critic_sketch_dim {
-                dst[c] = srow[c] / norm;
+        if !opsd_mode && !item.is_opsd {
+            // Extract compact 132-dim Critic state features from already-on-host `cap.final_normed` & `g_out.entropies`
+            let sk_h = matmul_rm(&cap.final_normed, &critic_proj, rows, h, critic_sketch_dim);
+            let mut seq_f = vec![0.0f32; rows * critic_feat_dim];
+            let denom = (rows.saturating_sub(1)).max(1) as f32;
+            for r in 0..rows {
+                let srow = &sk_h[r * critic_sketch_dim..(r + 1) * critic_sketch_dim];
+                let norm = (srow.iter().map(|&v| v * v).sum::<f32>()).sqrt().max(1e-6);
+                let dst = &mut seq_f[r * critic_feat_dim..(r + 1) * critic_feat_dim];
+                for c in 0..critic_sketch_dim {
+                    dst[c] = srow[c] / norm;
+                }
+                let frac = (r as f32) / denom;
+                dst[critic_sketch_dim] = 1.0;
+                dst[critic_sketch_dim + 1] = frac;
+                dst[critic_sketch_dim + 2] = frac * frac;
+                dst[critic_sketch_dim + 3] = g_out.entropies.get(r).copied().unwrap_or(0.0) * 0.25;
             }
-            let frac = (r as f32) / denom;
-            dst[critic_sketch_dim] = 1.0;
-            dst[critic_sketch_dim + 1] = frac;
-            dst[critic_sketch_dim + 2] = frac * frac;
-            dst[critic_sketch_dim + 3] = g_out.entropies.get(r).copied().unwrap_or(0.0) * 0.25;
+            critic_feats.push(seq_f);
+        } else if !opsd_mode {
+            critic_feats.push(vec![0.0f32; rows * critic_feat_dim]);
         }
-        critic_feats.push(seq_f);
 
-        // Compute unit pullback (`adv = 1.0`) — pullback is strictly linear in `adv`, so per-token
-        // advantages `A_{i,t}` can be applied cleanly right before Stage 2B upload!
-        let pb = compute_pullback_from_gpu_top64(
-            g_out.logps,
-            g_out.entropies,
-            &g_out.top_ids,
-            &g_out.top_probs,
-            &g_out.top_logits,
-            tgts,
-            &cap.final_blocks,
-            &cap.final_cur,
-            &cap.final_pre_norm,
-            &final_norm,
-            &output_res_query,
-            &host_unembed,
-            rows,
-            cap.num_blocks,
-            h,
-            vocab,
-            1.0f32,
-            softcap,
-            eps,
-            args.entropy_alpha,
-        );
+        let (pb, opsd_rev_advs) = if let Some((t_logps, t_ids, t_probs)) = teacher_top_opt {
+            let base_kls = compute_top64_forward_kl_per_token(
+                &t_ids,
+                &t_probs,
+                &g_out.top_ids,
+                &g_out.top_probs,
+                rows,
+            );
+            let mean_kl = base_kls.iter().map(|&v| v as f64).sum::<f64>() / rows.max(1) as f64;
+            opsd_kl_sum += mean_kl;
+            opsd_kl_cnt += 1;
+            let (pb, rev_advs) = if item.passed {
+                // Verified passing/recovered episode: exact Top-64 Forward-KL dense distribution matching!
+                let pb = compute_distill_pullback_from_gpu_top64(
+                    g_out.logps,
+                    g_out.entropies,
+                    &g_out.top_ids,
+                    &g_out.top_probs,
+                    &g_out.top_logits,
+                    &t_ids,
+                    &t_probs,
+                    &cap.final_blocks,
+                    &cap.final_cur,
+                    &cap.final_pre_norm,
+                    &final_norm,
+                    &output_res_query,
+                    &host_unembed,
+                    rows,
+                    cap.num_blocks,
+                    h,
+                    vocab,
+                    1.0f32,
+                    softcap,
+                    eps,
+                    want_dh_fin,
+                );
+                (pb, None)
+            } else {
+                // Failed episode: On-Policy Reverse-KL token advantage `clamp(log q_teacher(y_t) - log p_student(y_t), -2, 0)`!
+                // Suppresses ONLY the exact wrong token(s) where the teacher disagrees, without injecting
+                // backtracking/self-doubt text from teacher-forcing a derailed prefix!
+                let rev: Vec<f32> = t_logps
+                    .iter()
+                    .zip(g_out.logps.iter())
+                    .map(|(&tlp, &slp)| (tlp - slp).clamp(-2.0, 0.0) * args.opsd_weight)
+                    .collect();
+                let pb = compute_pullback_from_gpu_top64(
+                    g_out.logps,
+                    g_out.entropies,
+                    &g_out.top_ids,
+                    &g_out.top_probs,
+                    &g_out.top_logits,
+                    tgts,
+                    &cap.final_blocks,
+                    &cap.final_cur,
+                    &cap.final_pre_norm,
+                    &final_norm,
+                    &output_res_query,
+                    &host_unembed,
+                    rows,
+                    cap.num_blocks,
+                    h,
+                    vocab,
+                    1.0f32,
+                    softcap,
+                    eps,
+                    0.0,
+                    want_dh_fin,
+                );
+                (pb, Some(rev))
+            };
+            if is_cal_dream[di] {
+                item.teacher_top_ids = t_ids;
+                item.teacher_top_probs = t_probs;
+                item.base_teacher_kl = base_kls;
+            }
+            item.teacher_ids.clear();
+            item.teacher_ids.shrink_to_fit();
+            (pb, rev_advs)
+        } else {
+            (
+                compute_pullback_from_gpu_top64(
+                    g_out.logps,
+                    g_out.entropies,
+                    &g_out.top_ids,
+                    &g_out.top_probs,
+                    &g_out.top_logits,
+                    tgts,
+                    &cap.final_blocks,
+                    &cap.final_cur,
+                    &cap.final_pre_norm,
+                    &final_norm,
+                    &output_res_query,
+                    &host_unembed,
+                    rows,
+                    cap.num_blocks,
+                    h,
+                    vocab,
+                    1.0f32,
+                    softcap,
+                    eps,
+                    args.entropy_alpha,
+                    want_dh_fin,
+                ),
+                None,
+            )
+        };
+        if let Some(ra) = opsd_rev_advs {
+            item.token_advs = ra;
+        }
         ent_sum += pb.mean_entropy;
         item.logps = pb.logps;
         item.weights = pb.weights;
-        item.dh_coda = pb.dh_coda;
+        item.dh_coda = if relay_all && args.relay_check == 0 { Vec::new() } else { pb.dh_coda };
+        item.dh_fin = pb.dh_fin;
         dream_boundaries[di] = cap.coda_boundary;
         dream_routes[di] = engine
             .take_dream_route_trace()
@@ -1243,43 +1852,63 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     engine.set_dream_route_record(false);
 
-    // Run Exact Leave-One-Trajectory-Out Ridge Value Critic Diagnostic (~15ms on CPU!)
-    let critic_preds = fit_and_eval_loo_ridge_critic(&critic_feats, &dream_seqs, critic_feat_dim, 0.25);
-    drop(critic_feats);
-
-    if args.critic_diag {
-        println!("[tsuki] --critic-diag complete in {:.2}s. Cleaning up and exiting.", t_train.elapsed().as_secs_f64());
-        for ti in 0..n_targets {
-            if let Some(b) = d_q_sk[ti] { let _ = backend.free_device(b); }
-            if let Some(b) = d_u0_bases[ti] { let _ = backend.free_device(b); }
-        }
-        for buf in gpu_ctx.d_sconv_a.drain(..) { let _ = backend.free_device(buf); }
-        for buf in gpu_ctx.d_sconv_m.drain(..) { let _ = backend.free_device(buf); }
-        let _ = backend.free_device(gpu_ctx.d_x_buf);
-        let _ = backend.free_device(gpu_ctx.d_y_buf);
-        let _ = backend.free_device(gpu_ctx.d_dh_att);
-        let _ = backend.free_device(gpu_ctx.d_dy_wo);
-        let _ = backend.free_device(gpu_ctx.d_tmp_proj);
-        let _ = backend.free_device(gpu_ctx.d_g_rand);
-        let _ = backend.free_device(gpu_ctx.d_wo_f32);
-        let _ = backend.free_device(gpu_ctx.d_row_sw);
-        let _ = backend.free_device(gpu_ctx.d_dh_coda);
-        engine.free_unembed_scratch(unembed_sc);
-        return Ok(());
+    if opsd_kl_cnt > 0 {
+        println!(
+            "[tsuki-OPSD] Stage 1 Hindsight Teacher->Student dense pullback done ({} seqs) | mean base KL(q_teacher || p_student) = {:.4}",
+            opsd_kl_cnt,
+            opsd_kl_sum / opsd_kl_cnt as f64
+        );
     }
-
-    // Assign per-token advantages: A_{i,t} = r_eff - ((1 - kappa) * mu_g + kappa * V_{-i}(s_{i,t}))
-    // At kappa=0.0, this reduces identically to Dr. GRPO scalar `r_eff - mu_g`.
-    let kappa = args.critic_kappa.clamp(0.0, 1.0);
-    for (i, item) in dream_seqs.iter_mut().enumerate() {
-        let rows = item.logps.len();
-        let mut tadv = Vec::with_capacity(rows);
-        for t in 0..rows {
-            let v_pred = critic_preds[i][t].clamp(0.0, 1.0);
-            let baseline = (1.0 - kappa) * item.group_mu + kappa * v_pred;
-            tadv.push(item.r_eff - baseline);
+    if opsd_mode || has_opsd {
+        drop(critic_feats);
+        for item in &mut dream_seqs {
+            if item.is_opsd {
+                if item.token_advs.is_empty() {
+                    item.token_advs = vec![args.opsd_weight; item.logps.len()];
+                }
+            } else {
+                item.token_advs = vec![item.r_eff - item.group_mu; item.logps.len()];
+            }
         }
-        item.token_advs = tadv;
+    } else {
+        // Run Exact Leave-One-Trajectory-Out Ridge Value Critic Diagnostic (~15ms on CPU!)
+        let critic_preds = fit_and_eval_loo_ridge_critic(&critic_feats, &dream_seqs, critic_feat_dim, 0.25);
+        drop(critic_feats);
+
+        if args.critic_diag {
+            println!("[tsuki] --critic-diag complete in {:.2}s. Cleaning up and exiting.", t_train.elapsed().as_secs_f64());
+            for ti in 0..n_targets {
+                if let Some(b) = d_q_sk[ti] { let _ = backend.free_device(b); }
+                if let Some(b) = d_u0_bases[ti] { let _ = backend.free_device(b); }
+            }
+            for buf in gpu_ctx.d_sconv_a.drain(..) { let _ = backend.free_device(buf); }
+            for buf in gpu_ctx.d_sconv_m.drain(..) { let _ = backend.free_device(buf); }
+            let _ = backend.free_device(gpu_ctx.d_x_buf);
+            let _ = backend.free_device(gpu_ctx.d_y_buf);
+            let _ = backend.free_device(gpu_ctx.d_dh_att);
+            let _ = backend.free_device(gpu_ctx.d_dy_wo);
+            let _ = backend.free_device(gpu_ctx.d_tmp_proj);
+            let _ = backend.free_device(gpu_ctx.d_g_rand);
+            let _ = backend.free_device(gpu_ctx.d_wo_f32);
+            let _ = backend.free_device(gpu_ctx.d_row_sw);
+            let _ = backend.free_device(gpu_ctx.d_dh_coda);
+            engine.free_unembed_scratch(unembed_sc);
+            return Ok(());
+        }
+
+        // Assign per-token advantages: A_{i,t} = r_eff - ((1 - kappa) * mu_g + kappa * V_{-i}(s_{i,t}))
+        // At kappa=0.0, this reduces identically to Dr. GRPO scalar `r_eff - mu_g`.
+        let kappa = args.critic_kappa.clamp(0.0, 1.0);
+        for (i, item) in dream_seqs.iter_mut().enumerate() {
+            let rows = item.logps.len();
+            let mut tadv = Vec::with_capacity(rows);
+            for t in 0..rows {
+                let v_pred = critic_preds[i][t].clamp(0.0, 1.0);
+                let baseline = (1.0 - kappa) * item.group_mu + kappa * v_pred;
+                tadv.push(item.r_eff - baseline);
+            }
+            item.token_advs = tadv;
+        }
     }
 
     // Download compact oversampled Q sketches -> re-orthogonalize vs U0 AND Dream input mean (MeJA) -> QR -> upload Q -> free U0 & Q_sk!
@@ -1344,6 +1973,234 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // =========================================================================
+    // --relay-check: finite-difference check of the Method-B relay on real trajectories.
+    //   J(theta) = sum_t logp_t with the Top-8 routes pinned to the reference pass. For logical
+    //   layer `il` the post-attention hidden state is perturbed by `eps * u`:
+    //     a = dJ/du along u = relayed dh / |.|        (= |g| cos(relay, g))
+    //     b = dJ/du along u = raw dh_coda / |.|       (= |g| cos(raw,   g))
+    //     |g| from K isotropic unit probes: |g|^2 ~= N * mean(D_i^2)
+    // =========================================================================
+    if args.relay_check > 0 {
+        let t_chk = Instant::now();
+        let rc = args.relay_chunk.clamp(64, max_chunk);
+        smalltide_model_inkling2::engine::set_prefill_chunk(rc);
+        let mut rl = engine.alloc_dream_relay(rc, 1, max_seq_rows, false, false)?;
+        let layers: Vec<usize> = if args.relay_check_layers.is_empty() {
+            vec![47, 44, 42, 41, 36, 30, 29, 24, 18, 17, 12, 6, 5, 0]
+        } else {
+            args.relay_check_layers.clone()
+        };
+        rl.capture_layers = layers.clone();
+        println!(
+            "[tsuki-relay-check] relay stash = {:.1} MiB (chunk {} rows), K={} random probes/layer, layers {:?}",
+            rl.bytes as f64 / (1024.0 * 1024.0),
+            rc,
+            args.relay_check_dirs,
+            layers
+        );
+        let d_delta = backend.alloc_device(max_seq_rows * h * 4)?;
+        gpu_ctx.op = GpuStreamOp::RelayOnly;
+        for v in &mut gpu_ctx.phys_targets {
+            v.clear();
+        }
+        let mut chk_rng = Rng::new(4242);
+        let mut order: Vec<usize> = (0..dream_seqs.len()).filter(|&di| dream_seqs[di].ids.len() - dream_seqs[di].p_len >= 96).collect();
+        order.sort_by_key(|&di| dream_seqs[di].ids.len());
+        // Spread over the middle of the length distribution (30% .. 70% quantiles).
+        let nq = args.relay_check;
+        let picked: Vec<usize> = (0..nq)
+            .map(|i| {
+                let q = if nq == 1 { 0.5 } else { 0.3 + 0.4 * (i as f64) / ((nq - 1) as f64) };
+                order[((order.len() - 1) as f64 * q).round() as usize]
+            })
+            .collect();
+        let phys_name = |il: usize| -> String {
+            if il < loop_start {
+                format!("L{:02}", il)
+            } else if il < coda_logical_base {
+                format!("L{:02}p{}", loop_start + (il - loop_start) % core_len, (il - loop_start) / core_len)
+            } else {
+                format!("L{:02}", loop_end + (il - coda_logical_base))
+            }
+        };
+        let dot64 = |a: &[f32], b: &[f32]| -> f64 { a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum() };
+        // il -> (cos_relay, cos_raw, ratio, dJ/du relay, dJ/du raw, |g| estimate) per trajectory
+        let mut agg: BTreeMap<usize, Vec<(f64, f64, f64, f64, f64, f64)>> = BTreeMap::new();
+        for &di in &picked {
+            let item = &dream_seqs[di];
+            let rows = item.ids.len() - item.p_len;
+            let tgts = &item.ids[item.p_len..];
+            let n_el = (rows * h) as f64;
+            let tap_cfg = || DreamTapConfig {
+                pos_start: item.p_len - 1,
+                pos_end: item.ids.len() - 1,
+                min_layer: 0,
+                logical_layers: capture_ils.clone(),
+                capture_layers: false,
+                capture_moe_tmp: false,
+                moe_tmp_min_logical: coda_logical_base,
+                pass_patch: None,
+            };
+            // Pass A: live reference pass at the relay chunking; records every layer's Top-8 sets.
+            engine.set_dream_route_replay(None);
+            engine.set_dream_inject(None);
+            engine.set_dream_route_record(true);
+            gpu_ctx.relay = None;
+            let cap = engine.prefill_with_gpu_stream(&item.ids, tap_cfg(), &gpu_ctx)?;
+            let trace = engine.take_dream_route_trace().map(Arc::new);
+            engine.set_dream_route_record(false);
+            let g_out = engine.unembed_logp_ent_top64_with_scratch(&unembed_sc, &cap.final_normed, tgts, true)?;
+            let pb = compute_pullback_from_gpu_top64(
+                g_out.logps,
+                g_out.entropies,
+                &g_out.top_ids,
+                &g_out.top_probs,
+                &g_out.top_logits,
+                tgts,
+                &cap.final_blocks,
+                &cap.final_cur,
+                &cap.final_pre_norm,
+                &final_norm,
+                &output_res_query,
+                &host_unembed,
+                rows,
+                cap.num_blocks,
+                h,
+                vocab,
+                1.0f32,
+                softcap,
+                eps,
+                args.entropy_alpha,
+                true,
+            );
+            // Pass B: pinned routes + relay; captures each checked layer's relayed dh.
+            engine.set_dream_route_replay(trace.clone());
+            upload_f32_to_device(&*backend, rl.d_dh_fin, &pb.dh_fin, stream)?;
+            gpu_ctx.relay = Some(rl.clone());
+            let cap_b = engine.prefill_with_gpu_stream(&item.ids, tap_cfg(), &gpu_ctx)?;
+            gpu_ctx.relay = None;
+            let eval_j = |eng: &mut Inkling2Engine<CudaBackend>, inj: Option<(usize, f32)>| -> Result<f64, Box<dyn std::error::Error>> {
+                eng.set_dream_inject(inj.map(|(il, e)| DreamInject { il, delta: d_delta, eps: e }));
+                let c = eng.prefill_with_gpu_stream(&item.ids, tap_cfg(), &gpu_ctx)?;
+                let g = eng.unembed_logp_ent_top64_with_scratch(&unembed_sc, &c.final_normed, tgts, false)?;
+                Ok(g.logps.iter().map(|&x| x as f64).sum())
+            };
+            let j0 = eval_j(&mut engine, None)?;
+            let j0b = eval_j(&mut engine, None)?;
+            println!(
+                "[tsuki-relay-check] seq {di}: {} rows | J0={:.4} (repeat diff {:.2e}) | relay {:.2}s, pairs skipped {}/{}",
+                rows,
+                j0,
+                (j0 - j0b).abs(),
+                cap_b.relay_secs,
+                cap_b.relay_skipped_pairs,
+                cap_b.relay_pairs
+            );
+            println!("    layer      |h|_rms   cos(relay,raw)  dJ/du relay (rho .001/.002)   dJ/du raw (.001/.002)     |g| est   cos(relay,g)  cos(raw,g)  ratio   lin(rand)  probe-corr relay/raw");
+            let n_raw = dot64(&pb.dh_coda, &pb.dh_coda).sqrt();
+            for &il in &layers {
+                let Some(d_rel) = cap_b.relay_dh.iter().find(|(l, _)| *l == il).map(|x| &x.1) else { continue };
+                let ffn_norm = cap_b.relay_ffn_sq.iter().find(|(l, _)| *l == il).map(|x| x.1.sqrt()).unwrap_or(0.0);
+                if d_rel.len() != rows * h || ffn_norm <= 0.0 {
+                    println!("    {:<9} relay capture missing ({} values)", phys_name(il), d_rel.len());
+                    continue;
+                }
+                let n_rel = dot64(d_rel, d_rel).sqrt();
+                let cos_rr = dot64(d_rel, &pb.dh_coda) / (n_rel * n_raw).max(1e-30);
+                let fd = |eng: &mut Inkling2Engine<CudaBackend>, dir: &[f32], dnorm: f64, rho: f64| -> Result<f64, Box<dyn std::error::Error>> {
+                    let u: Vec<f32> = dir.iter().map(|&x| (x as f64 / dnorm.max(1e-30)) as f32).collect();
+                    upload_f32_to_device(&*backend, d_delta, &u, stream)?;
+                    let e = (rho * ffn_norm) as f32;
+                    let jp = eval_j(eng, Some((il, e)))?;
+                    let jm = eval_j(eng, Some((il, -e)))?;
+                    Ok((jp - jm) / (2.0 * e as f64))
+                };
+                let a1 = fd(&mut engine, d_rel, n_rel, 0.001)?;
+                let a2 = fd(&mut engine, d_rel, n_rel, 0.002)?;
+                let b1 = fd(&mut engine, &pb.dh_coda, n_raw, 0.001)?;
+                let b2 = fd(&mut engine, &pb.dh_coda, n_raw, 0.002)?;
+                // Isotropic probes.
+                let k_dirs = args.relay_check_dirs.max(4);
+                let (mut s_dd, mut s_dr, mut s_rr, mut s_dc, mut s_cc) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                let (mut lin_num, mut lin_a, mut lin_b) = (0.0f64, 0.0f64, 0.0f64);
+                let mut delta = vec![0.0f32; rows * h];
+                for k in 0..k_dirs {
+                    for v in delta.iter_mut() {
+                        *v = chk_rng.next_normal();
+                    }
+                    let dn = dot64(&delta, &delta).sqrt();
+                    // Two step sizes per probe: the forward is not smooth below the activation /
+                    // KV-cache quantization steps, which adds step-independent noise to J. The
+                    // cross product D(e) * D(2e) is an estimate of the signal power that this
+                    // noise does not inflate (independent between the two measurements).
+                    let _ = k;
+                    let d = fd(&mut engine, &delta, dn, 0.02)?;
+                    let d2 = fd(&mut engine, &delta, dn, 0.04)?;
+                    let dm = 0.5 * (d + d2);
+                    let p_rel = dot64(d_rel, &delta) / dn;
+                    let p_raw = dot64(&pb.dh_coda, &delta) / dn;
+                    s_dd += d * d2;
+                    s_dr += dm * p_rel;
+                    s_rr += p_rel * p_rel;
+                    s_dc += dm * p_raw;
+                    s_cc += p_raw * p_raw;
+                    lin_num += d * d2;
+                    lin_a += d * d;
+                    lin_b += d2 * d2;
+                }
+                // A non-positive cross product means the probes are below the noise at this layer:
+                // no gradient-norm estimate, the cosines are reported as NaN (the two directional
+                // derivatives stay valid on their own).
+                let g_est = if s_dd > 0.0 { (n_el * s_dd / k_dirs as f64).sqrt() } else { f64::NAN };
+                let (a_m, b_m) = (0.5 * (a1 + a2), 0.5 * (b1 + b2));
+                let (cos_rel, cos_raw) = (a_m / g_est, b_m / g_est);
+                let ratio = if b_m.abs() > 1e-30 { a_m / b_m } else { f64::NAN };
+                let s_dd = 0.5 * (lin_a + lin_b); // probe-corr denominators use the raw power
+                let lin = lin_num / (lin_a * lin_b).sqrt().max(1e-30);
+                let corr_rel = s_dr / (s_dd * s_rr).sqrt().max(1e-30);
+                let corr_raw = s_dc / (s_dd * s_cc).sqrt().max(1e-30);
+                println!(
+                    "    {:<9} {:>8.4}  {:>+8.4}       {:>+11.4e} / {:>+11.4e}   {:>+11.4e} / {:>+11.4e}   {:>9.3e}  {:>+8.4}     {:>+8.4}   {:>+7.2}  {:>+6.3}    {:>+6.3} / {:>+6.3}",
+                    phys_name(il),
+                    ffn_norm / n_el.sqrt(),
+                    cos_rr,
+                    a1,
+                    a2,
+                    b1,
+                    b2,
+                    g_est,
+                    cos_rel,
+                    cos_raw,
+                    ratio,
+                    lin,
+                    corr_rel,
+                    corr_raw
+                );
+                agg.entry(il).or_default().push((cos_rel, cos_raw, ratio, a_m, b_m, g_est));
+            }
+            engine.set_dream_inject(None);
+            engine.set_dream_route_replay(None);
+        }
+        println!("[tsuki-relay-check] mean over {} trajectories:", picked.len());
+        println!("    layer      cos(relay,g)  cos(raw dh_coda,g)   dJ/du relay : dJ/du raw (ratio of sums)");
+        let mut rows_json = Vec::new();
+        for (il, v) in agg.iter().rev() {
+            let ok: Vec<_> = v.iter().filter(|x| x.0.is_finite() && x.1.is_finite()).collect();
+            let n = ok.len().max(1) as f64;
+            let (cr, cc) = (ok.iter().map(|x| x.0).sum::<f64>() / n, ok.iter().map(|x| x.1).sum::<f64>() / n);
+            let (sa, sb) = (v.iter().map(|x| x.3).sum::<f64>(), v.iter().map(|x| x.4).sum::<f64>());
+            println!("    {:<9} {:>+8.4}      {:>+8.4}             {:>+7.2}", phys_name(*il), cr, cc, if sb.abs() > 1e-12 { sa / sb } else { f64::NAN });
+            rows_json.push(serde_json::json!({"logical": il, "layer": phys_name(*il), "cos_relay": cr, "cos_raw": cc, "per_seq": v.iter().map(|x| serde_json::json!([x.3, x.4, if x.5.is_finite() { serde_json::json!(x.5) } else { Value::Null }])).collect::<Vec<_>>()}));
+        }
+        if let Some(p) = args.out_overlay.parent() {
+            let _ = std::fs::create_dir_all(p);
+            std::fs::write(p.join("tsuki_relay_check.json"), serde_json::to_string_pretty(&serde_json::json!({"trajectories": picked.len(), "probe_dirs": args.relay_check_dirs, "layers": rows_json}))?)?;
+        }
+        println!("[tsuki-relay-check] done in {:.1}s", t_chk.elapsed().as_secs_f64());
+        return Ok(());
+    }
+
+    // =========================================================================
     // STAGE 2B: On-GPU Oversampled Woodbury (k_work -> Exact Jacobi SVD rank-r!)
     //           Uses L17 Boundary Cache in Coda mode (8x faster — skips 42/48 layers!)
     // =========================================================================
@@ -1384,10 +2241,22 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => 0,
             TargetRole::GateAttn => 1,
             TargetRole::Router => 2,
+            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
         };
         if let Some(slot) = gpu_ctx.phys_targets[ts.ip].iter_mut().find(|s| s.role == role_u8) {
             slot.rank = ka;
         }
+    }
+    // Method-B relay: per-layer targets instead of the raw Coda pullback (see `--relay`).
+    let (mut relay_secs, mut relay_pairs, mut relay_skipped, mut relay_bytes) = (0.0f64, 0u64, 0u64, 0usize);
+    let relay_rows = args.relay_chunk.clamp(64, max_chunk);
+    if relay_on {
+        let rank_max = q_bases_host.iter().map(|q| q.1).max().unwrap_or(q_work_rank);
+        let rl = engine.alloc_dream_relay(relay_rows, rank_max, max_seq_rows, true, relay_mode == "upstream")?;
+        relay_bytes = rl.bytes;
+        gpu_ctx.relay = Some(rl);
+        gpu_ctx.op = GpuStreamOp::Stage2BRelay;
+        smalltide_model_inkling2::engine::set_prefill_chunk(relay_rows);
     }
     sample_vram();
 
@@ -1397,18 +2266,31 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         let rows = item.weights.len();
         let seq_norm = 1024.0f32 / (rows.max(1) as f32);
         let sw: Vec<f32> = item.weights.iter().map(|&w| (w * seq_norm).sqrt()).collect();
-        // Apply per-token advantage `A_{i,t}` to unit `dh_coda` right before GPU upload!
         let mut dh_scaled = vec![0.0f32; rows * h];
-        for r in 0..rows {
-            let a_t = item.token_advs[r];
-            let src = &item.dh_coda[r * h..(r + 1) * h];
-            let dst = &mut dh_scaled[r * h..(r + 1) * h];
-            for d in 0..h {
-                dst[d] = src[d] * a_t;
+        if !item.dh_coda.is_empty() {
+            for r in 0..rows {
+                let a_t = item.token_advs[r];
+                let src = &item.dh_coda[r * h..(r + 1) * h];
+                let dst = &mut dh_scaled[r * h..(r + 1) * h];
+                for d in 0..h {
+                    dst[d] = src[d] * a_t;
+                }
             }
+            upload_f32_to_device(&*backend, gpu_ctx.d_dh_coda, &dh_scaled, stream)?;
         }
         upload_f32_to_device(&*backend, gpu_ctx.d_row_sw, &sw, stream)?;
-        upload_f32_to_device(&*backend, gpu_ctx.d_dh_coda, &dh_scaled, stream)?;
+        if let Some(rl) = gpu_ctx.relay.as_ref() {
+            // Same per-token advantage on the relay seed (the relay is linear and token-local).
+            for r in 0..rows {
+                let a_t = item.token_advs[r];
+                let src = &item.dh_fin[r * h..(r + 1) * h];
+                let dst = &mut dh_scaled[r * h..(r + 1) * h];
+                for d in 0..h {
+                    dst[d] = src[d] * a_t;
+                }
+            }
+            upload_f32_to_device(&*backend, rl.d_dh_fin, &dh_scaled, stream)?;
+        }
 
         let tap_cfg = DreamTapConfig {
             pos_start: item.p_len - 1,
@@ -1420,7 +2302,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             moe_tmp_min_logical: coda_logical_base,
             pass_patch: None,
         };
-        let _ = if args.coda_only {
+        let cap2 = if args.coda_only {
             if let Some(ref bnd) = dream_boundaries[di] {
                 engine.prefill_from_coda_boundary_with_gpu_stream(&item.ids, tap_cfg, &gpu_ctx, bnd)?
             } else {
@@ -1429,7 +2311,27 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             engine.prefill_with_gpu_stream(&item.ids, tap_cfg, &gpu_ctx)?
         };
+        relay_secs += cap2.relay_secs;
+        relay_pairs += cap2.relay_pairs;
+        relay_skipped += cap2.relay_skipped_pairs;
     }
+    if relay_on {
+        sample_vram();
+        smalltide_model_inkling2::engine::set_prefill_chunk(max_chunk);
+        if let Some(rl) = gpu_ctx.relay.take() {
+            engine.free_dream_relay(rl);
+        }
+        println!(
+            "[tsuki] Stage 2B relay ({}): {:.2}s inside the backward relay | stash {:.1} MiB (chunk {} rows) | routed pairs skipped (expert not resident): {}/{}",
+            args.relay,
+            relay_secs,
+            relay_bytes as f64 / (1024.0 * 1024.0),
+            relay_rows,
+            relay_skipped,
+            relay_pairs
+        );
+    }
+    let stage2b_fwd_s = t2.elapsed().as_secs_f64();
     // Release non-calibration L17 boundary snapshots immediately to keep host RAM minimal
     for di in 0..dream_seqs.len() {
         if !is_cal_dream[di] {
@@ -1464,6 +2366,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => pm.wo_norm,
             TargetRole::GateAttn => pm.gate_norm,
             TargetRole::Router => pm.router_norm,
+            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
         };
         let bn = l2_norm(&b);
         if bn > 1e-8 && w_norm > 1e-8 {
@@ -1525,6 +2428,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => lora_wo[ad.layer_idx] = Some(mat),
             TargetRole::GateAttn => lora_gate[ad.layer_idx] = Some(mat),
             TargetRole::Router => lora_router[ad.layer_idx] = Some(mat),
+            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
         }
     }
     let d_z_lora = backend.alloc_device(max_chunk * args.rank.max(16) * 4)?;
@@ -1783,12 +2687,13 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut a_vec: Vec<f32> = Vec::new();
     let mut w_vec: Vec<f32> = Vec::new();
-    for &di in &cal_dream_idx {
+    for (ci, &di) in cal_dream_idx.iter().enumerate() {
         let item = &dream_seqs[di];
-        // Match Dr. GRPO zero-length-bias weighting in Stage 3 QP as well!
+        // Match Dr. GRPO zero-length-bias weighting + exact zero-mean paired calibration advantage!
         let seq_norm = 1024.0f32 / (item.weights.len().max(1) as f32);
-        for (t, &wt) in item.weights.iter().enumerate() {
-            a_vec.push(item.token_advs[t]);
+        let c_adv = cal_dream_adv[ci];
+        for &wt in &item.weights {
+            a_vec.push(c_adv);
             w_vec.push(wt * seq_norm);
         }
     }
@@ -1925,10 +2830,28 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                     &unembed_sc,
                     &cap.final_normed,
                     &item.ids[item.p_len..],
-                    false,
+                    item.is_opsd && item.passed,
                 )?;
-                for (&ln, &lo) in g_out.logps.iter().zip(item.logps.iter()) {
-                    raw_dlp.push(ln - lo);
+                if item.is_opsd && item.passed {
+                    let new_kls = compute_top64_forward_kl_per_token(
+                        &item.teacher_top_ids,
+                        &item.teacher_top_probs,
+                        &g_out.top_ids,
+                        &g_out.top_probs,
+                        g_out.logps.len(),
+                    );
+                    for (&bk, &nk) in item.base_teacher_kl.iter().zip(new_kls.iter()) {
+                        raw_dlp.push(bk - nk);
+                    }
+                } else if item.is_opsd {
+                    // Failed OPSD episode: exact Reverse-KL token-advantage gain `A_t * (logp_new - logp_old)`
+                    for ((&ln, &lo), &ta) in g_out.logps.iter().zip(item.logps.iter()).zip(item.token_advs.iter()) {
+                        raw_dlp.push(ta * (ln - lo));
+                    }
+                } else {
+                    for (&ln, &lo) in g_out.logps.iter().zip(item.logps.iter()) {
+                        raw_dlp.push(ln - lo);
+                    }
                 }
             }
             break (raw_dlp, raw_dh, probe_kl);
@@ -1970,7 +2893,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             .map(|(&u, (&w, &a))| (u as f64) * (w as f64) * (a as f64))
             .sum::<f64>()
             / n_drm_tok as f64;
-        // Sequence-clustered standard error of the gain (tokens of one rollout are correlated).
+        // Prompt-pair clustered standard error of the gain (pairs [2p, 2p+1] share the same prompt!).
         let mut seq_gain: Vec<f64> = Vec::with_capacity(cal_dream_idx.len());
         let mut off = 0usize;
         for &di in &cal_dream_idx {
@@ -1982,15 +2905,19 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             seq_gain.push(sg);
             off += n_t;
         }
-        let n_seq = seq_gain.len().max(2) as f64;
-        let sg_mean = seq_gain.iter().sum::<f64>() / n_seq;
-        let sg_var = seq_gain.iter().map(|v| (v - sg_mean) * (v - sg_mean)).sum::<f64>() / (n_seq - 1.0);
-        let gain_se = (sg_var * n_seq).sqrt() / n_drm_tok as f64 / pe as f64;
+        let pair_gains: Vec<f64> = if has_opsd {
+            seq_gain.clone()
+        } else {
+            seq_gain.chunks(2).map(|ch| ch.iter().sum::<f64>()).collect()
+        };
+        let n_grp = pair_gains.len().max(2) as f64;
+        let pg_mean = pair_gains.iter().sum::<f64>() / n_grp;
+        let pg_var = pair_gains.iter().map(|v| (v - pg_mean) * (v - pg_mean)).sum::<f64>() / (n_grp - 1.0);
+        let gain_se = (pg_var * n_grp).sqrt() / n_drm_tok as f64 / pe as f64;
         let t_stat = raw_gain / gain_se.max(1e-12);
         blk_gain_t[bi] = t_stat;
-        // Upstream blocks are measured through re-rolled quantization noise: credit them only with
-        // the one-sigma lower confidence bound of their gain.
-        let credited = if deep && frozen_routes { (raw_gain - gain_se).max(0.0) } else { raw_gain };
+        // Symmetric block credit across ALL depths (zero asymmetric handicap against upstream layers!)
+        let credited = raw_gain.max(0.0);
         blk_raw_gains[bi] = credited;
         println!(
             "  {:20} | eps={:.4} | d_gain/eps={:+.6} (t={:+.2}, credited {:+.6}) | excess_KL={:.6} floor={:.6} | Fisher_SNR(g/sqrtKL)={:+.5}",
@@ -2025,7 +2952,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         let s_kl: Vec<f64> = (0..n_blk)
             .map(|i| blk_kls[i].sqrt() / (probe_eps_used[i] as f64).max(1e-6))
             .collect();
-        let damp = 0.15f64;
+        // Anti-collapse diagonal ridge damping (0.50 instead of 0.15) so correlated depth blocks
+        // share updates smoothly across Prelude + Loop Core + Coda instead of collapsing onto 1 block.
+        let damp = 0.50f64;
         for i in 0..n_blk {
             rhs[i] = blk_raw_gains[i].max(0.0);
             for j in 0..=i {
@@ -2040,9 +2969,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let mut gamma_raw = solve_nnqp(&h_mat, &rhs, n_blk, 1200);
-        // Coda KL cap: a pure gain-per-KL allocation hands Coda (strong, noise-free probes) nearly
-        // the whole budget and starves everything upstream. Solve the two groups separately and
-        // split the budget explicitly, so the upstream layers always get their reserved share.
+        // Coda KL cap: keep Coda strictly subordinate (`coda_kl_cap`, default 15%) and reserve
+        // the majority of the budget for Prelude + Loop Core.
         let cap = args.coda_kl_cap.clamp(0.0, 1.0) as f64;
         if !args.coda_only && cap < 1.0 {
             let is_deep: Vec<bool> =
@@ -2086,7 +3014,72 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                     (1.0 - cap) * 100.0
                 );
             } else if k_deep <= 1e-18 {
-                println!("  [coda-kl-cap] no upstream block has a credited positive gain; nothing to reserve");
+                println!("  [coda-kl-cap] no upstream block has a positive gain; nothing to reserve");
+            }
+        }
+        // Per-block anti-collapse cap: prevent ANY single block (e.g. L23 or B0) from taking > max_block_share
+        // of the total diagonal KL weight when multiple blocks have positive Fisher SNR!
+        let max_blk = args.max_block_share.clamp(0.15, 1.0) as f64;
+        let pos_blks: Vec<usize> = (0..n_blk).filter(|&i| rhs[i] > 1e-12 && h_mat[i * n_blk + i] > 1e-18).collect();
+        if pos_blks.len() >= 2 && max_blk < 0.999 {
+            // Seed any positive-SNR block that NNQP zeroed out with a small SNR-proportional floor before capping
+            let mut w_diag: Vec<f64> = (0..n_blk).map(|i| gamma_raw[i] * gamma_raw[i] * h_mat[i * n_blk + i]).collect();
+            let w_tot: f64 = w_diag.iter().sum();
+            if w_tot > 1e-18 {
+                // Blend 70% QP + 30% SNR-proportional across positive blocks (respecting coda_kl_cap!)
+                let mut snr_w = vec![0.0f64; n_blk];
+                let snr_sum: f64 = pos_blks.iter().map(|&i| blk_snrs[i].max(0.0)).sum();
+                if snr_sum > 1e-12 {
+                    for &i in &pos_blks {
+                        snr_w[i] = blk_snrs[i].max(0.0) / snr_sum;
+                    }
+                    if !args.coda_only && cap < 1.0 {
+                        let c_sum: f64 = (0..n_blk).filter(|&i| !blocks[i].layers.iter().any(|&ip| ip < coda_start)).map(|i| snr_w[i]).sum();
+                        let d_sum: f64 = (0..n_blk).filter(|&i| blocks[i].layers.iter().any(|&ip| ip < coda_start)).map(|i| snr_w[i]).sum();
+                        if c_sum > 1e-12 && d_sum > 1e-12 {
+                            for i in 0..n_blk {
+                                let deep = blocks[i].layers.iter().any(|&ip| ip < coda_start);
+                                snr_w[i] = if deep { snr_w[i] * (1.0 - cap) / d_sum } else { snr_w[i] * cap / c_sum };
+                            }
+                        }
+                    }
+                    for i in 0..n_blk {
+                        let qp_share = w_diag[i] / w_tot;
+                        w_diag[i] = 0.70 * qp_share + 0.30 * snr_w[i];
+                    }
+                } else {
+                    for i in 0..n_blk {
+                        w_diag[i] /= w_tot;
+                    }
+                }
+                // Iterative water-filling clamp so no block exceeds max_blk
+                for _ in 0..8 {
+                    let mut excess = 0.0f64;
+                    let mut free_sum = 0.0f64;
+                    for &i in &pos_blks {
+                        if w_diag[i] > max_blk {
+                            excess += w_diag[i] - max_blk;
+                            w_diag[i] = max_blk;
+                        } else if w_diag[i] > 0.0 {
+                            free_sum += w_diag[i];
+                        }
+                    }
+                    if excess <= 1e-9 || free_sum <= 1e-12 {
+                        break;
+                    }
+                    for &i in &pos_blks {
+                        if w_diag[i] < max_blk - 1e-9 {
+                            w_diag[i] += excess * (w_diag[i] / free_sum);
+                        }
+                    }
+                }
+                for i in 0..n_blk {
+                    gamma_raw[i] = if h_mat[i * n_blk + i] > 1e-18 && w_diag[i] > 0.0 {
+                        (w_diag[i] / h_mat[i * n_blk + i]).sqrt()
+                    } else {
+                        0.0
+                    };
+                }
             }
         }
         // Scale gamma_phys_unit so that the predicted quadratic Canary KL at tau=1.0 equals 0.55 * max_can_kl!
@@ -2200,7 +3193,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut surr_sum = 0.0f64;
-        for &di in &cal_dream_idx {
+        for (ci, &di) in cal_dream_idx.iter().enumerate() {
             let item = &dream_seqs[di];
             let tap_cfg = DreamTapConfig {
                 pos_start: item.p_len - 1,
@@ -2227,14 +3220,35 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 &unembed_sc,
                 &cap.final_normed,
                 &item.ids[item.p_len..],
-                false,
+                item.is_opsd && item.passed,
             )?;
             let mut seq_s = 0.0f64;
-            for (t, (&nlp, &olp)) in g_out.logps.iter().zip(item.logps.iter()).enumerate() {
-                let adv = item.token_advs[t] as f64;
-                let ratio = ((nlp - olp) as f64).clamp(-8.0, 8.0).exp();
-                let clipped = ratio.clamp(0.8, 1.28);
-                seq_s += (ratio * adv).min(clipped * adv) - adv;
+            if item.is_opsd && item.passed {
+                let new_kls = compute_top64_forward_kl_per_token(
+                    &item.teacher_top_ids,
+                    &item.teacher_top_probs,
+                    &g_out.top_ids,
+                    &g_out.top_probs,
+                    g_out.logps.len(),
+                );
+                let w_opsd = cal_dream_adv[ci] as f64;
+                for (&bk, &nk) in item.base_teacher_kl.iter().zip(new_kls.iter()) {
+                    seq_s += w_opsd * (bk - nk) as f64;
+                }
+            } else if item.is_opsd {
+                for ((&nlp, &olp), &ta) in g_out.logps.iter().zip(item.logps.iter()).zip(item.token_advs.iter()) {
+                    let adv = ta as f64;
+                    let ratio = ((nlp - olp) as f64).clamp(-8.0, 8.0).exp();
+                    let clipped = ratio.clamp(0.8, 1.28);
+                    seq_s += (ratio * adv).min(clipped * adv) - adv;
+                }
+            } else {
+                let adv = cal_dream_adv[ci] as f64;
+                for (&nlp, &olp) in g_out.logps.iter().zip(item.logps.iter()) {
+                    let ratio = ((nlp - olp) as f64).clamp(-8.0, 8.0).exp();
+                    let clipped = ratio.clamp(0.8, 1.28);
+                    seq_s += (ratio * adv).min(clipped * adv) - adv;
+                }
             }
             surr_sum += seq_s / g_out.logps.len().max(1) as f64;
         }
@@ -2447,6 +3461,11 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         "ab_bf16_vs_f32": ab_rows,
         "routes": if frozen_routes { "upstream_pinned" } else { "live" },
         "coda_kl_cap": args.coda_kl_cap,
+        "relay": args.relay,
+        "relay_secs": (relay_secs * 100.0).round() / 100.0,
+        "relay_stash_mib": (relay_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+        "relay_skipped_pairs": relay_skipped,
+        "stage2b_forward_s": (stage2b_fwd_s * 100.0).round() / 100.0,
         "guard_reroll_floor_kl": (comb_floor * 1e6).round() / 1e6,
         "guard_floor_forgiven_kl": (floor_credit as f64 * 1e6).round() / 1e6,
         "audit_placebo_baked_live_kl": if audit_placebo_bake_live.is_finite() { serde_json::json!((audit_placebo_bake_live * 1e6).round() / 1e6) } else { Value::Null },

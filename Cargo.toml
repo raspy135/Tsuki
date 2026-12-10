@@ -10,6 +10,7 @@ smalltide-core = { path = "../smalltide/crates/smalltide-core" }
 smalltide-io = { path = "../smalltide/crates/smalltide-io" }
 smalltide-tide = { path = "../smalltide/crates/smalltide-tide" }
 smalltide-model-inkling2 = { path = "../smalltide/crates/smalltide-model-inkling2" }
+smalltide-model-qwen4 = { path = "../smalltide/crates/smalltide-model-qwen4" }
 smalltide-backend-cuda = { path = "../smalltide/crates/smalltide-backend-cuda" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

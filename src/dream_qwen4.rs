@@ -1,0 +1,2408 @@
+//! Full-40L Method-B Token-Local VJP + Null-Space + Woodbury + Equal-KL Method X Dreaming RL
+//! and Hindsight OPSD v2 engine for **Qwen4-35B-A3B** (`smalltide-model-qwen4`).
+//!
+//! Symmetric 80 dense targets across ALL 40 layers (ZERO Coda bias, ZERO artificial caps):
+//!   - Role 0 (`AttnOut`): `linear_attn.out_proj.weight` (30 GDN layers) & `self_attn.o_proj.weight` (10 QSA layers)
+//!   - Role 1 (`SharedDown`): `mlp.shared_expert.down_proj.weight` (all 40 layers)
+//!
+//! Zero Python, zero PyTorch, zero extra CUDA kernels, O(1) extra Dream VRAM!
+
+use crate::chat_template::encode_qwen4_prompt_and_full;
+use crate::dream::DreamArgs;
+use crate::linalg::{cholesky_solve, l2_norm, qr_reduced, solve_nnqp, svd_compress_woodbury, Rng};
+use crate::overlay::{
+    apply_lowrank_to_bf16, load_overlay_safetensors, save_overlay_safetensors,
+    stack_with_prev_overlay, LowRankAdapter, TargetRole,
+};
+use crate::pullback::{
+    compute_qwen4_distill_pullback_from_top64, compute_qwen4_pullback_from_top64, HostUnembedBf16,
+};
+use serde_json::Value;
+use smalltide_backend_cuda::CudaBackend;
+use smalltide_core::{ComputeBackend, DeviceBuf};
+use smalltide_io::quant::bf16_to_f32;
+use smalltide_io::tokenizer::BpeTokenizer;
+use smalltide_model_qwen4::config::Qwen4LayerKind;
+use smalltide_model_qwen4::packer::ShardedSafetensors;
+use smalltide_model_qwen4::dream_tap::{
+    alloc_upload_f32, download_f32, upload_f32, Qwen4DreamInject, Qwen4DreamLora, Qwen4GpuStreamCtx,
+    Qwen4LayerStash, Qwen4LoraMat, Qwen4RouteTrace, Qwen4StreamOp, Qwen4TargetSlot,
+    QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_SHARED_DOWN,
+};
+use smalltide_model_qwen4::engine::{Qwen4Engine, Qwen4EngineConfig};
+use smalltide_model_qwen4::pager::Qwen4RescueMode;
+use smalltide_model_qwen4::weights::DensePrecision;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Returns `true` if `model_dir/config.json` identifies a Qwen4 model.
+pub fn is_qwen4_model_dir(model_dir: &Path) -> bool {
+    let cfg_path = model_dir.join("config.json");
+    let Ok(txt) = std::fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let lc = txt.to_ascii_lowercase();
+    lc.contains("\"qwen4") || lc.contains("qwen4moe")
+}
+
+fn load_qwen4_tokenizer(model_dir: &Path) -> Result<BpeTokenizer, Box<dyn std::error::Error>> {
+    let direct = model_dir.join("tokenizer.json");
+    if direct.exists() {
+        return Ok(BpeTokenizer::from_file(&direct)?);
+    }
+    let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
+    if compat.exists() {
+        return Ok(BpeTokenizer::from_file(&compat)?);
+    }
+    Err(format!(
+        "Missing tokenizer.json or tokenizer-compat/tokenizer.json in {}",
+        model_dir.display()
+    )
+    .into())
+}
+
+fn load_tensor_f32(st: &mut ShardedSafetensors, key: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let (dtype, _shape, raw) = st.read_tensor_bytes(key)?;
+    match dtype.as_str() {
+        "F32" => Ok(raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()),
+        "BF16" => Ok(raw
+            .chunks_exact(2)
+            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()),
+        other => Err(format!("Unsupported dtype '{other}' for {key}").into()),
+    }
+}
+
+fn load_tensor_bf16(st: &mut ShardedSafetensors, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let (dtype, _shape, raw) = st.read_tensor_bytes(key)?;
+    match dtype.as_str() {
+        "BF16" => Ok(raw),
+        "F32" => {
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for ch in raw.chunks_exact(4) {
+                let f = f32::from_le_bytes(ch.try_into().unwrap());
+                out.extend_from_slice(&smalltide_io::quant::f32_to_bf16(f).to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(format!("Unsupported dtype '{other}' for {key}").into()),
+    }
+}
+
+fn bf16_frobenius_norm(raw: &[u8]) -> f32 {
+    let mut s = 0.0f64;
+    for ch in raw.chunks_exact(2) {
+        let v = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]])) as f64;
+        s += v * v;
+    }
+    s.sqrt() as f32
+}
+
+struct Q4LayerHostMeta {
+    attn_key: String,
+    sh_key: String,
+    attn_bf16: Vec<u8>,
+    sh_bf16: Vec<u8>,
+    attn_norm: f32,
+    sh_norm: f32,
+}
+
+#[derive(Clone)]
+struct Q4TargetSpec {
+    layer_idx: usize,
+    role: u8,
+    out_f: usize,
+    in_f: usize,
+    r0: usize,
+    k_sk: usize,
+    key: String,
+}
+
+struct Q4DepthBlock {
+    name: &'static str,
+    layers: Vec<usize>,
+    probe_eps: f32,
+}
+
+struct Q4Seq {
+    task_id: String,
+    is_opsd: bool,
+    is_tool: bool,
+    passed: bool,
+    r_eff: f32,
+    group_mu: f32,
+    ids: Vec<u32>,
+    p_len: usize,
+    teacher_ids: Vec<u32>,
+    teacher_p_len: usize,
+    teacher_top_ids: Vec<u32>,
+    teacher_top_probs: Vec<f32>,
+    base_teacher_kl: Vec<f32>,
+    adv: f32,
+    logps: Vec<f32>,
+    weights: Vec<f32>,
+    token_advs: Vec<f32>,
+    dh_top: Vec<f32>,      // [rows * 8192]
+    critic_feats: Vec<f32>, // [rows * CRITIC_DIM] compact sketched causal state features
+}
+
+const CRITIC_SKETCH: usize = 128;
+const CRITIC_DIM: usize = CRITIC_SKETCH + 3; // 128 sketched final_mixed + t/T + H_t + 1.0
+
+fn roc_auc(scores: &[(f32, bool)]) -> f64 {
+    let mut pos = Vec::new();
+    let mut neg = Vec::new();
+    for &(s, p) in scores {
+        if p { pos.push(s); } else { neg.push(s); }
+    }
+    if pos.is_empty() || neg.is_empty() {
+        return 0.5;
+    }
+    let mut wins = 0.0f64;
+    for &sp in &pos {
+        for &sn in &neg {
+            if sp > sn {
+                wins += 1.0;
+            } else if (sp - sn).abs() < 1e-12 {
+                wins += 0.5;
+            }
+        }
+    }
+    wins / ((pos.len() * neg.len()) as f64)
+}
+
+struct Q4Canary {
+    ids: Vec<u32>,
+    p_len: usize,
+    base_logps: Vec<f32>,
+    base_top_ids: Vec<u32>,
+    base_top_probs: Vec<f32>,
+    base_route: Option<Qwen4RouteTrace>,
+}
+
+/// Top-64 full-distribution KL(P_base || P_new) + token-1 KL(p_base || p_new).
+fn compute_canary_kl(
+    base_logps: &[f32],
+    new_logps: &[f32],
+    base_top_ids: &[u32],
+    base_top_probs: &[f32],
+    new_top_ids: &[u32],
+    new_top_probs: &[f32],
+) -> (f64, f64, usize) {
+    let n = base_logps.len().min(new_logps.len());
+    let mut kl_tok1 = 0.0f64;
+    let mut kl_full = 0.0f64;
+    for i in 0..n {
+        let d = (new_logps[i] - base_logps[i]) as f64;
+        kl_tok1 += (d.exp() - d - 1.0).max(0.0);
+
+        let b_ids = &base_top_ids[i * 64..(i + 1) * 64];
+        let b_ps = &base_top_probs[i * 64..(i + 1) * 64];
+        let n_ids = &new_top_ids[i * 64..(i + 1) * 64];
+        let n_ps = &new_top_probs[i * 64..(i + 1) * 64];
+        let mut p_sum = 0.0f64;
+        let mut q_sum = 0.0f64;
+        let mut new_min_p = 1.0f64;
+        for j in 0..64 {
+            if n_ids[j] == u32::MAX {
+                break;
+            }
+            let pj = (n_ps[j] as f64).max(1e-7);
+            if pj < new_min_p {
+                new_min_p = pj;
+            }
+        }
+        let q_floor = new_min_p.min(1e-3).max(1e-6);
+        let mut row_kl = 0.0f64;
+        for k in 0..64 {
+            let vid = b_ids[k];
+            if vid == u32::MAX {
+                break;
+            }
+            let p = (b_ps[k] as f64).max(1e-12);
+            p_sum += p;
+            let mut q = q_floor;
+            let mut found = false;
+            for j in 0..64 {
+                if n_ids[j] == u32::MAX {
+                    break;
+                }
+                if n_ids[j] == vid {
+                    q = (n_ps[j] as f64).max(1e-12);
+                    found = true;
+                    break;
+                }
+            }
+            if !found && p > 1e-3 {
+                // Guard against GPU top-64 tie/drop artifact: fall back to smooth bound rather than fake 0.006 spike
+                q = p.min(q_floor.max(p * 0.5));
+            }
+            q_sum += q;
+            row_kl += p * (p / q).ln();
+        }
+        let p_tail = (1.0 - p_sum).max(1e-7);
+        let q_tail = (1.0 - q_sum).max(1e-7);
+        if p_tail > 1e-5 {
+            row_kl += p_tail * (p_tail / q_tail).ln();
+        }
+        kl_full += row_kl.max(0.0);
+    }
+    (kl_full, kl_tok1, n)
+}
+
+fn default_qwen4_canaries() -> Vec<(Vec<Value>, Vec<Value>, String, String)> {
+    vec![
+        (
+            vec![serde_json::json!({"role": "user", "content": "Explain in 2 crisp sentences why hash tables achieve O(1) average lookup."})],
+            vec![],
+            "Hash tables map keys through a hash function to array indices. With a bounded load factor, collisions stay short so lookups inspect O(1) entries on average.".to_string(),
+            "A hash table computes an integer hash of each key to index directly into an underlying array, avoiding linear scans. When the load factor is kept bounded via resizing, collisions per bucket remain small and constant on average, yielding O(1) expected lookup time.".to_string(),
+        ),
+        (
+            vec![serde_json::json!({"role": "user", "content": "Write a 3-line Python function `gcd(a, b)` using Euclid's algorithm."})],
+            vec![],
+            "Standard iterative Euclidean GCD.".to_string(),
+            "```python\ndef gcd(a: int, b: int) -> int:\n    while b:\n        a, b = b, a % b\n    return abs(a)\n```".to_string(),
+        ),
+        (
+            vec![serde_json::json!({"role": "user", "content": "What is the capital of Japan and what is 17 * 23?"})],
+            vec![],
+            "Capital of Japan is Tokyo. 17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391.".to_string(),
+            "The capital of Japan is Tokyo, and 17 * 23 = 391.".to_string(),
+        ),
+        (
+            vec![serde_json::json!({"role": "user", "content": "Briefly explain the difference between TCP and UDP."})],
+            vec![],
+            "TCP is connection-oriented and reliable; UDP is connectionless and low-overhead.".to_string(),
+            "TCP is connection-oriented and guarantees ordered, reliable delivery with congestion control, whereas UDP is connectionless and sends independent datagrams with minimal overhead and no delivery guarantee.".to_string(),
+        ),
+        (
+            vec![serde_json::json!({"role": "user", "content": "In Rust, why does the borrow checker reject two simultaneous mutable references to the same value?"})],
+            vec![],
+            "Aliasing mutable references can cause data races and iterator invalidation.".to_string(),
+            "Preventing aliased mutable references eliminates data races, dangling pointers, and iterator invalidation at compile time by enforcing exclusive write access to any memory location.".to_string(),
+        ),
+        (
+            vec![serde_json::json!({"role": "user", "content": "Convert 100 degrees Celsius to Fahrenheit and Kelvin."})],
+            vec![],
+            "F = 100 * 9/5 + 32 = 212. K = 100 + 273.15 = 373.15.".to_string(),
+            "100 degrees Celsius equals 212 degrees Fahrenheit and 373.15 Kelvin.".to_string(),
+        ),
+    ]
+}
+
+fn load_qwen4_canaries(
+    base_eval_json: &Path,
+    tok: &BpeTokenizer,
+    max_seq_len: usize,
+) -> Vec<Q4Canary> {
+    let mut out = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string(base_eval_json) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            if let Some(arr) = v.get("results").and_then(|x| x.as_array()) {
+                for r in arr {
+                    let passed = r.get("passed").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if !passed {
+                        continue;
+                    }
+                    let msgs = r.get("messages").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    if msgs.is_empty() {
+                        continue;
+                    }
+                    let tools = r.get("tools").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let rc = r.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
+                    let content = r.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                    let tcs = r.get("tool_calls").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let (p_ids, mut f_ids) =
+                        encode_qwen4_prompt_and_full(tok, &msgs, &tools, rc, content, &tcs, "high");
+                    if p_ids.len() + 4 >= max_seq_len {
+                        continue;
+                    }
+                    if f_ids.len() > max_seq_len {
+                        f_ids.truncate(max_seq_len);
+                    }
+                    if f_ids.len() <= p_ids.len() + 2 {
+                        continue;
+                    }
+                    out.push(Q4Canary {
+                        ids: f_ids,
+                        p_len: p_ids.len(),
+                        base_logps: Vec::new(),
+                        base_top_ids: Vec::new(),
+                        base_top_probs: Vec::new(),
+                        base_route: None,
+                    });
+                    if out.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if out.len() < 4 {
+        for (msgs, tools, rc, content) in default_qwen4_canaries() {
+            let (p_ids, mut f_ids) =
+                encode_qwen4_prompt_and_full(tok, &msgs, &tools, &rc, &content, &[], "high");
+            if f_ids.len() > max_seq_len {
+                f_ids.truncate(max_seq_len);
+            }
+            if f_ids.len() > p_ids.len() + 2 {
+                out.push(Q4Canary {
+                    ids: f_ids,
+                    p_len: p_ids.len(),
+                    base_logps: Vec::new(),
+                    base_top_ids: Vec::new(),
+                    base_top_probs: Vec::new(),
+                    base_route: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn load_jsonl(path: &Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let f = File::open(path)?;
+    let rdr = BufReader::new(f);
+    let mut rows = Vec::new();
+    for line in rdr.lines() {
+        let l = line?;
+        let t = l.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            rows.push(v);
+        }
+    }
+    Ok(rows)
+}
+
+fn filter_essential_tools_q4(tools: &[Value], obs_tcs: &[Value], expected: Option<&str>, max_tools: usize) -> Vec<Value> {
+    if tools.len() <= max_tools {
+        return tools.to_vec();
+    }
+    let mut keep_names: Vec<String> = Vec::new();
+    if let Some(exp) = expected {
+        keep_names.push(exp.to_string());
+    }
+    for tc in obs_tcs {
+        if let Some(n) = tc.get("function").and_then(|f| f.get("name")).and_then(|x| x.as_str()) {
+            keep_names.push(n.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for t in tools {
+        let n = t.get("function").unwrap_or(t).get("name").and_then(|x| x.as_str()).unwrap_or("");
+        if keep_names.iter().any(|k| k == n) {
+            out.push(t.clone());
+        }
+    }
+    for t in tools {
+        if out.len() >= max_tools {
+            break;
+        }
+        let n = t.get("function").unwrap_or(t).get("name").and_then(|x| x.as_str()).unwrap_or("");
+        if !keep_names.iter().any(|k| k == n) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+fn fit_qwen4_sequence(
+    tok: &BpeTokenizer,
+    messages: &[Value],
+    tools: &[Value],
+    rc: &str,
+    content: &str,
+    tcs: &[Value],
+    expected_tool: Option<&str>,
+    max_seq_len: usize,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let prompt_only = rc.is_empty() && content.is_empty() && tcs.is_empty();
+    let mut cur_msgs = messages.to_vec();
+    let mut cur_tools = tools.to_vec();
+    for step in 0..10 {
+        let (p_ids, mut f_ids) =
+            encode_qwen4_prompt_and_full(tok, &cur_msgs, &cur_tools, rc, content, tcs, "high");
+        let margin = if prompt_only { 4 } else { 16 };
+        if p_ids.len() + margin <= max_seq_len {
+            if f_ids.len() > max_seq_len {
+                f_ids.truncate(max_seq_len);
+            }
+            if prompt_only || f_ids.len() > p_ids.len() + 2 {
+                return Some((p_ids, f_ids));
+            }
+            return None;
+        }
+        if step == 0 && cur_tools.len() > 6 {
+            cur_tools = filter_essential_tools_q4(&cur_tools, tcs, expected_tool, 6);
+        } else if cur_msgs.len() > 2 {
+            // Drop oldest non-system message
+            if let Some(pos) = cur_msgs.iter().position(|m| m.get("role").and_then(|x| x.as_str()) != Some("system")) {
+                if pos + 1 < cur_msgs.len() {
+                    cur_msgs.remove(pos);
+                    continue;
+                }
+            }
+            // Trim system prompt if still too long
+            if let Some(sys) = cur_msgs.first_mut() {
+                if let Some(s) = sys.get("content").and_then(|x| x.as_str()) {
+                    if s.len() > 1600 {
+                        let cut: String = s.chars().take(s.chars().count() / 2).collect();
+                        sys["content"] = Value::String(cut);
+                        continue;
+                    }
+                }
+            }
+            break;
+        } else {
+            // Trim longest message content by 30% so long waking prompts still fit!
+            if let Some(longest) = cur_msgs
+                .iter_mut()
+                .max_by_key(|m| m.get("content").and_then(|x| x.as_str()).map_or(0, |s| s.len()))
+            {
+                if let Some(s) = longest.get("content").and_then(|x| x.as_str()) {
+                    let nc = s.chars().count();
+                    if nc > 600 {
+                        let cut: String = s.chars().take((nc * 7) / 10).collect();
+                        longest["content"] = Value::String(cut);
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn build_clean_teacher_messages_q4(messages: &[Value], task: &Value) -> Option<Vec<Value>> {
+    let ds = task.get("distilled_skill");
+    let skill_rule = ds
+        .and_then(|d| d.get("skill_rule"))
+        .or_else(|| task.get("skill_rule"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let avoid = ds
+        .and_then(|d| d.get("avoid"))
+        .or_else(|| task.get("avoid"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hindsight = task
+        .get("hindsight_note")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut notes = Vec::new();
+    if let Some(sr) = skill_rule {
+        notes.push(format!("- {sr}"));
+    }
+    if let Some(av) = avoid {
+        notes.push(format!("- Avoid: {av}"));
+    }
+    if notes.is_empty() {
+        if let Some(h) = hindsight {
+            notes.push(format!("- {h}"));
+        }
+    }
+    if notes.is_empty() {
+        return None;
+    }
+    let guidance = format!("[Domain Guidance]\n{}", notes.join("\n"));
+    let mut out = messages.to_vec();
+    if let Some(first) = out.first_mut() {
+        if first.get("role").and_then(|x| x.as_str()) == Some("system") {
+            let cur = first.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            first["content"] = Value::String(format!("{cur}\n\n{guidance}"));
+            return Some(out);
+        }
+    }
+    out.insert(0, serde_json::json!({"role": "system", "content": guidance}));
+    Some(out)
+}
+
+fn build_qwen4_lora_gpu(
+    b: &CudaBackend,
+    adapters: &[LowRankAdapter],
+    n_layers: usize,
+    max_rows: usize,
+    stream: smalltide_core::Stream,
+) -> Result<Qwen4DreamLora, Box<dyn std::error::Error>> {
+    let mut attn_out: Vec<Option<Qwen4LoraMat>> = vec![None; n_layers];
+    let mut shared_down: Vec<Option<Qwen4LoraMat>> = vec![None; n_layers];
+    let mut max_rank = 1usize;
+    let mut max_out = 2048usize;
+    for ad in adapters {
+        if ad.rank == 0 {
+            continue;
+        }
+        max_rank = max_rank.max(ad.rank);
+        max_out = max_out.max(ad.out_f);
+        let mat = Qwen4LoraMat {
+            d_a: alloc_upload_f32(b, &ad.a, stream)?,
+            d_b: alloc_upload_f32(b, &ad.b, stream)?,
+            rank: ad.rank,
+            in_f: ad.in_f,
+            out_f: ad.out_f,
+        };
+        match ad.role {
+            TargetRole::Qwen4AttnOut => attn_out[ad.layer_idx] = Some(mat),
+            TargetRole::Qwen4SharedDown => shared_down[ad.layer_idx] = Some(mat),
+            _ => {}
+        }
+    }
+    let d_tmp = b.alloc_device((max_rows * max_rank * 4).max(16))?;
+    let d_b_t = b.alloc_device((max_out * max_rank * 4).max(16))?;
+    Ok(Qwen4DreamLora {
+        attn_out,
+        shared_down,
+        scales: vec![0.0f32; n_layers],
+        d_tmp,
+        d_b_t,
+        max_rank,
+    })
+}
+
+fn free_qwen4_lora_gpu(b: &CudaBackend, lora: Qwen4DreamLora) {
+    for m in lora.attn_out.into_iter().flatten() {
+        let _ = b.free_device(m.d_a);
+        let _ = b.free_device(m.d_b);
+    }
+    for m in lora.shared_down.into_iter().flatten() {
+        let _ = b.free_device(m.d_a);
+        let _ = b.free_device(m.d_b);
+    }
+    let _ = b.free_device(lora.d_tmp);
+    let _ = b.free_device(lora.d_b_t);
+}
+
+/// Evaluates objective gain + Canary KL for a candidate `Qwen4DreamLora` scaling vector `scales[0..40]`.
+#[allow(clippy::too_many_arguments)]
+fn eval_qwen4_candidate(
+    engine: &mut Qwen4Engine<CudaBackend>,
+    usc: &smalltide_model_qwen4::dream_tap::Qwen4UnembedScratch,
+    lora: &mut Qwen4DreamLora,
+    layer_scales: &[f32],
+    canaries: &[Q4Canary],
+    cal_seqs: &[&Q4Seq],
+    cal_routes: &[Option<Qwen4RouteTrace>],
+    use_frozen_routes: bool,
+    eval_chunk: usize,
+) -> Result<(f64, f64, f64, f64), Box<dyn std::error::Error>> {
+    lora.scales.copy_from_slice(layer_scales);
+
+    // 1. Canary KL
+    let mut sum_kl_full = 0.0f64;
+    let mut sum_kl_tok1 = 0.0f64;
+    let mut n_can_toks = 0usize;
+    let mut sum_flip = 0.0f64;
+    let mut n_flip = 0usize;
+    for can in canaries {
+        let replay = if use_frozen_routes { can.base_route.as_ref() } else { None };
+        let mut rec = if !use_frozen_routes && can.base_route.is_some() {
+            Some(Qwen4RouteTrace::new(engine.cfg.num_hidden_layers, can.ids.len()))
+        } else {
+            None
+        };
+        let cap = engine.prefill_for_dream(
+            &can.ids,
+            can.p_len - 1,
+            can.ids.len() - 1,
+            false,
+            Some(lora),
+            None,
+            rec.as_mut(),
+            replay,
+            None,
+            Some(eval_chunk),
+        )?;
+        let targets = &can.ids[can.p_len..];
+        let uout = engine.dream_unembed_top64(usc, &cap.final_mixed, targets, true)?;
+        let (kf, kt, nt) = compute_canary_kl(
+            &can.base_logps,
+            &uout.logps,
+            &can.base_top_ids,
+            &can.base_top_probs,
+            &uout.top_ids,
+            &uout.top_probs,
+        );
+        sum_kl_full += kf;
+        sum_kl_tok1 += kt;
+        n_can_toks += nt;
+        if let (Some(br), Some(nr)) = (&can.base_route, &rec) {
+            sum_flip += br.set_flip_fraction(nr);
+            n_flip += 1;
+        }
+    }
+    let can_kl_full = sum_kl_full / (n_can_toks.max(1) as f64);
+    let can_kl_tok1 = sum_kl_tok1 / (n_can_toks.max(1) as f64);
+    let flip_frac = if n_flip > 0 { sum_flip / n_flip as f64 } else { 0.0 };
+
+    // 2. Calibration objective gain (Huberized RLVR + OPSD Forward-KL reduction!)
+    let mut total_gain = 0.0f64;
+    for (ci, seq) in cal_seqs.iter().enumerate() {
+        let replay = if use_frozen_routes { cal_routes[ci].as_ref() } else { None };
+        let cap = engine.prefill_for_dream(
+            &seq.ids,
+            seq.p_len - 1,
+            seq.ids.len() - 1,
+            false,
+            Some(lora),
+            None,
+            None,
+            replay,
+            None,
+            Some(eval_chunk),
+        )?;
+        let targets = &seq.ids[seq.p_len..];
+        let want_t64 = seq.is_opsd && !seq.teacher_top_ids.is_empty();
+        let uout = engine.dream_unembed_top64(usc, &cap.final_mixed, targets, want_t64)?;
+        let nr = targets.len();
+        if want_t64 {
+            // Exact OPSD Forward-KL gain: mean_t (KL_base(q||p0) - KL_new(q||p_new))
+            let mut sum_dkl = 0.0f64;
+            for i in 0..nr {
+                let t_ids = &seq.teacher_top_ids[i * 64..(i + 1) * 64];
+                let t_ps = &seq.teacher_top_probs[i * 64..(i + 1) * 64];
+                let n_ids = &uout.top_ids[i * 64..(i + 1) * 64];
+                let n_ps = &uout.top_probs[i * 64..(i + 1) * 64];
+                let mut new_kl = 0.0f64;
+                for k in 0..64 {
+                    let tid = t_ids[k];
+                    if tid == u32::MAX {
+                        break;
+                    }
+                    let q = (t_ps[k] as f64).max(1e-12);
+                    let mut p_new = 1e-8f64;
+                    for j in 0..64 {
+                        if n_ids[j] == u32::MAX {
+                            break;
+                        }
+                        if n_ids[j] == tid {
+                            p_new = (n_ps[j] as f64).max(1e-12);
+                            break;
+                        }
+                    }
+                    new_kl += q * (q / p_new).ln();
+                }
+                sum_dkl += (seq.base_teacher_kl[i] as f64 - new_kl.max(0.0)).clamp(-0.5, 0.5);
+            }
+            total_gain += (seq.adv as f64) * (sum_dkl / nr.max(1) as f64);
+        } else {
+            // Huberized RLVR objective: mean_t adv_t * w_t * clamp(logp_new - logp_base, -0.5, 0.5)
+            let mut sum_g = 0.0f64;
+            for i in 0..nr {
+                let d = ((uout.logps[i] - seq.logps[i]) as f64).clamp(-0.5, 0.5);
+                let a = seq.token_advs[i] as f64;
+                let w = seq.weights[i] as f64;
+                sum_g += a * w * d;
+            }
+            total_gain += sum_g / nr.max(1) as f64;
+        }
+    }
+    let avg_gain = total_gain / cal_seqs.len().max(1) as f64;
+    Ok((avg_gain, can_kl_full, can_kl_tok1, flip_frac))
+}
+
+/// Main entry point for **Qwen4-35B-A3B** Full-40L Method-B Dreaming RL & OPSD v2.
+pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let t_total = Instant::now();
+    eprintln!("========================================================================");
+    eprintln!("  tsuki — Qwen4-35B-A3B Full-40L Method-B Dreaming RL & Hindsight OPSD");
+    eprintln!("  Model:   {}", args.model_dir.display());
+    eprintln!("  Targets: 40 layers x 2 dense (AttnOut + SharedDown = 80 targets, 0 Coda bias)");
+    eprintln!("========================================================================");
+
+    // 1. Initialize CUDA backend & Qwen4Engine (BF16 dense + NVFP4 experts, 1 lane)
+    let backend = Arc::new(CudaBackend::new(0)?);
+    let (used_b0, budget_b0) = backend.resident_vram_info().unwrap_or((0, 0));
+    eprintln!(
+        "[qwen4-dream] Initial Process GPU VRAM: {:.2} GiB used / {:.2} GiB budget",
+        used_b0 as f64 / 1073741824.0,
+        budget_b0 as f64 / 1073741824.0
+    );
+
+    let tok = load_qwen4_tokenizer(&args.model_dir)?;
+    let mut ecfg = Qwen4EngineConfig::new(&args.model_dir);
+    ecfg.lanes = 1;
+    ecfg.enable_mtp = false;
+    ecfg.dflash2_dir = None;
+    ecfg.max_seq = args.max_seq_len + 64;
+    ecfg.kv_pool_tokens = args.max_seq_len + 64;
+    ecfg.kv_initial_tokens = args.max_seq_len + 64;
+    ecfg.prefill_chunk = 256;
+    ecfg.dense_precision = DensePrecision::Bf16;
+    ecfg.lm_head_precision = DensePrecision::Bf16;
+    ecfg.pager.vram_headroom_mb = 2048;
+    ecfg.pager.rescue_mode = Qwen4RescueMode::Exact;
+    ecfg.pager.priors_update = false;
+
+    let mut engine = Qwen4Engine::load(backend.clone(), ecfg)?;
+    let (used_b1, _) = backend.resident_vram_info().unwrap_or((0, 0));
+    let vram_after_engine = used_b1.saturating_sub(used_b0);
+    eprintln!(
+        "[qwen4-dream] Engine loaded ({} layers, H={}, C={}, V={}): {:.2} GiB VRAM used",
+        engine.cfg.num_hidden_layers,
+        engine.cfg.hidden_size,
+        engine.cfg.hc_count,
+        engine.cfg.vocab_size,
+        vram_after_engine as f64 / 1073741824.0,
+    );
+
+    let n_layers = engine.cfg.num_hidden_layers;
+    let h = engine.cfg.hidden_size;
+    let c = engine.cfg.hc_count;
+    let hc_h = engine.cfg.hc_hidden_size();
+    let inter = engine.cfg.moe_intermediate_size;
+    let vocab = engine.cfg.vocab_size;
+    let eps = engine.cfg.rms_norm_eps;
+    let stream = engine.compute_stream;
+
+    // 2. Load Host RAM lm_head + per-layer VJP metadata (mlp_hc_norm, router_f32, base target BF16)
+    eprintln!("[qwen4-dream] Loading Host RAM lm_head & per-layer VJP metadata...");
+    let t_meta = Instant::now();
+    let host_unembed = HostUnembedBf16::load_from_sharded(&args.model_dir, "lm_head.weight", vocab, h)?;
+    let mut st = ShardedSafetensors::open(&args.model_dir)?;
+    let final_hc_norm_w =
+        load_tensor_f32(&mut st, "model.language_model.hyper_connection_mixer.hc_norm.weight")?;
+    let mut mlp_hc_norms: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
+    let mut router_f32_host: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
+    let mut layer_meta: Vec<Q4LayerHostMeta> = Vec::with_capacity(n_layers);
+
+    let init_ov = if let Some(ref p) = args.init_overlay {
+        if p.exists() {
+            Some(load_overlay_safetensors(p)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    for l in 0..n_layers {
+        let lp = format!("model.language_model.layers.{l}");
+        mlp_hc_norms.push(load_tensor_f32(&mut st, &format!("{lp}.mlp_hyper_connection.hc_norm.weight"))?);
+        router_f32_host.push(load_tensor_f32(&mut st, &format!("{lp}.mlp.gate.weight"))?);
+
+        let attn_key = engine.dream_target_key(l, QWEN4_ROLE_ATTN_OUT);
+        let sh_key = engine.dream_target_key(l, QWEN4_ROLE_SHARED_DOWN);
+        let mut attn_bf16 = load_tensor_bf16(&mut st, &attn_key)?;
+        let mut sh_bf16 = load_tensor_bf16(&mut st, &sh_key)?;
+
+        // Apply --init-overlay (multi-night continuation!) directly to both host BF16 & GPU weights
+        if let Some(ref prev) = init_ov {
+            if let Some((rk, in_f, out_f, a, b)) = prev.get(&attn_key) {
+                let ad = LowRankAdapter {
+                    key: attn_key.clone(),
+                    layer_idx: l,
+                    role: TargetRole::Qwen4AttnOut,
+                    out_f: *out_f,
+                    in_f: *in_f,
+                    rank: *rk,
+                    a: a.clone(),
+                    b: b.clone(),
+                };
+                attn_bf16 = apply_lowrank_to_bf16(&attn_bf16, &ad, 1.0);
+                engine.patch_layer_bf16(l, QWEN4_ROLE_ATTN_OUT, &attn_bf16)?;
+            }
+            if let Some((rk, in_f, out_f, a, b)) = prev.get(&sh_key) {
+                let ad = LowRankAdapter {
+                    key: sh_key.clone(),
+                    layer_idx: l,
+                    role: TargetRole::Qwen4SharedDown,
+                    out_f: *out_f,
+                    in_f: *in_f,
+                    rank: *rk,
+                    a: a.clone(),
+                    b: b.clone(),
+                };
+                sh_bf16 = apply_lowrank_to_bf16(&sh_bf16, &ad, 1.0);
+                engine.patch_layer_bf16(l, QWEN4_ROLE_SHARED_DOWN, &sh_bf16)?;
+            }
+        }
+
+        let attn_norm = bf16_frobenius_norm(&attn_bf16);
+        let sh_norm = bf16_frobenius_norm(&sh_bf16);
+        layer_meta.push(Q4LayerHostMeta {
+            attn_key,
+            sh_key,
+            attn_bf16,
+            sh_bf16,
+            attn_norm,
+            sh_norm,
+        });
+    }
+    eprintln!(
+        "[qwen4-dream] Host metadata ready in {:.2}s (init_overlay={})",
+        t_meta.elapsed().as_secs_f64(),
+        init_ov.as_ref().map_or(0, |m| m.len())
+    );
+
+    // 3. Load Canaries + Training Sequences (RLVR, OPSD v2, or Hybrid!)
+    let mut canaries = load_qwen4_canaries(&args.base_eval_json, &tok, args.max_seq_len);
+    eprintln!("[qwen4-dream] Canaries loaded: {}", canaries.len());
+
+    let mut seqs: Vec<Q4Seq> = Vec::new();
+    let want_opsd = args.opsd_tasks_jsonl.is_some();
+    let want_rlvr = !want_opsd || args.hybrid_rlvr;
+
+    if want_rlvr && args.rollouts_jsonl.exists() {
+        let raw_rows = load_jsonl(&args.rollouts_jsonl)?;
+        let mut by_task: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for r in raw_rows {
+            let tid = r
+                .get("task_id")
+                .or_else(|| r.get("id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            if let Some(samples) = r.get("samples").and_then(|x| x.as_array()) {
+                let p_msgs = r.get("messages").cloned();
+                let p_tools = r.get("tools").cloned();
+                for sm in samples {
+                    let mut obj = sm.clone();
+                    if let Some(map) = obj.as_object_mut() {
+                        map.entry("task_id".to_string()).or_insert_with(|| Value::String(tid.clone()));
+                        if !map.contains_key("messages") {
+                            if let Some(ref pm) = p_msgs {
+                                map.insert("messages".to_string(), pm.clone());
+                            }
+                        }
+                        if !map.contains_key("tools") {
+                            if let Some(ref pt) = p_tools {
+                                map.insert("tools".to_string(), pt.clone());
+                            }
+                        }
+                    }
+                    by_task.entry(tid.clone()).or_default().push(obj);
+                }
+            } else {
+                by_task.entry(tid).or_default().push(r);
+            }
+        }
+        let mut task_defs: HashMap<String, Value> = HashMap::new();
+        if args.night1_tasks_jsonl.exists() {
+            if let Ok(trows) = load_jsonl(&args.night1_tasks_jsonl) {
+                for t in trows {
+                    if let Some(id) = t.get("id").or_else(|| t.get("task_id")).and_then(|x| x.as_str()) {
+                        task_defs.insert(id.to_string(), t);
+                    }
+                }
+            }
+        }
+        for (tid, group) in &by_task {
+            // Preserve exact zero-sum group centering!
+            // If non-truncated rollouts already have reward variance, use only those (clean logic signal).
+            // Otherwise, if failures are due to max_tokens truncation, keep all rollouts with 0.5x weight
+            // so the model still learns concise reasoning without dominating logic gradients.
+            let non_trunc: Vec<&Value> = group
+                .iter()
+                .filter(|g| g.get("finish_reason").and_then(|x| x.as_str()) != Some("length"))
+                .collect();
+            let calc_reffs = |slice: &[&Value]| -> Vec<f32> {
+                slice
+                    .iter()
+                    .map(|g| {
+                        let passed = g.get("passed").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let rew = g.get("reward").and_then(|x| x.as_f64()).unwrap_or(if passed { 1.0 } else { 0.0 }) as f32;
+                        0.5 * (if passed { 1.0 } else { 0.0 }) + 0.5 * rew
+                    })
+                    .collect()
+            };
+            let nt_reffs = calc_reffs(&non_trunc);
+            let nt_has_var = if nt_reffs.len() >= 2 {
+                let mn = nt_reffs.iter().copied().fold(f32::INFINITY, f32::min);
+                let mx = nt_reffs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                (mx - mn) > 0.1
+            } else {
+                false
+            };
+            let (active_group, reffs, trunc_scale): (Vec<&Value>, Vec<f32>, f32) = if nt_has_var {
+                (non_trunc, nt_reffs, 1.0)
+            } else {
+                let all_refs: Vec<&Value> = group.iter().collect();
+                let all_reffs = calc_reffs(&all_refs);
+                let has_trunc = all_refs.iter().any(|g| g.get("finish_reason").and_then(|x| x.as_str()) == Some("length"));
+                (all_refs, all_reffs, if has_trunc { 0.5 } else { 1.0 })
+            };
+            let mu = reffs.iter().sum::<f32>() / (reffs.len().max(1) as f32);
+            let tdef = task_defs.get(tid);
+            for (g, &reff) in active_group.iter().zip(reffs.iter()) {
+                let adv = (reff - mu) * trunc_scale;
+                if adv.abs() < 0.05 {
+                    continue;
+                }
+                let msgs = g
+                    .get("messages")
+                    .and_then(|x| x.as_array())
+                    .or_else(|| tdef.and_then(|t| t.get("messages")).and_then(|x| x.as_array()))
+                    .cloned()
+                    .unwrap_or_default();
+                if msgs.is_empty() {
+                    continue;
+                }
+                let tools = g
+                    .get("tools")
+                    .and_then(|x| x.as_array())
+                    .or_else(|| tdef.and_then(|t| t.get("tools")).and_then(|x| x.as_array()))
+                    .cloned()
+                    .unwrap_or_default();
+                let rc = g.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
+                let content = g.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                let tcs = g.get("tool_calls").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                let Some((p_ids, f_ids)) =
+                    fit_qwen4_sequence(&tok, &msgs, &tools, rc, content, &tcs, None, args.max_seq_len)
+                else {
+                    continue;
+                };
+                seqs.push(Q4Seq {
+                    task_id: tid.clone(),
+                    is_opsd: false,
+                    is_tool: !tools.is_empty(),
+                    passed: g.get("passed").and_then(|x| x.as_bool()).unwrap_or(false),
+                    r_eff: reff,
+                    group_mu: mu,
+                    p_len: p_ids.len(),
+                    ids: f_ids,
+                    teacher_ids: Vec::new(),
+                    teacher_p_len: 0,
+                    teacher_top_ids: Vec::new(),
+                    teacher_top_probs: Vec::new(),
+                    base_teacher_kl: Vec::new(),
+                    adv,
+                    logps: Vec::new(),
+                    weights: Vec::new(),
+                    token_advs: Vec::new(),
+                    dh_top: Vec::new(),
+                    critic_feats: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // Load OPSD episodes (+ optional experience replay)
+    let mut opsd_paths = Vec::new();
+    if let Some(ref p) = args.opsd_tasks_jsonl {
+        opsd_paths.push(p.clone());
+    }
+    if let Some(ref p) = args.replay_opsd_jsonl {
+        if p.exists() {
+            opsd_paths.push(p.clone());
+        }
+    }
+    for op_path in &opsd_paths {
+        let rows = load_jsonl(op_path)?;
+        for t in rows {
+            let tid = t.get("id").and_then(|x| x.as_str()).unwrap_or("opsd").to_string();
+            let msgs = t.get("messages").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            let tools = t.get("tools").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            let Some(obs) = t.get("observed_response") else {
+                continue;
+            };
+            let rc = obs.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
+            let content = obs.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            let tcs = obs.get("tool_calls").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            let exp_tool = t.get("expected_tool").and_then(|x| x.as_str());
+            let kind = t.get("episode_kind").and_then(|x| x.as_str()).unwrap_or("");
+            let is_failed = matches!(kind, "tool_failure" | "loop_retry_abort");
+
+            let Some((p_ids, f_ids)) =
+                fit_qwen4_sequence(&tok, &msgs, &tools, rc, content, &tcs, exp_tool, args.max_seq_len)
+            else {
+                continue;
+            };
+            let resp_ids = &f_ids[p_ids.len()..];
+            if is_failed {
+                // OPSD v2: failed trajectories get gentle Reverse-KL suppression (never Forward-KL onto derailed prefix!)
+                seqs.push(Q4Seq {
+                    task_id: tid,
+                    is_opsd: false,
+                    is_tool: !tools.is_empty(),
+                    passed: false,
+                    r_eff: 0.0,
+                    group_mu: 0.35 * args.opsd_weight,
+                    p_len: p_ids.len(),
+                    ids: f_ids,
+                    teacher_ids: Vec::new(),
+                    teacher_p_len: 0,
+                    teacher_top_ids: Vec::new(),
+                    teacher_top_probs: Vec::new(),
+                    base_teacher_kl: Vec::new(),
+                    adv: -0.35 * args.opsd_weight,
+                    logps: Vec::new(),
+                    weights: Vec::new(),
+                    token_advs: Vec::new(),
+                    dh_top: Vec::new(),
+                    critic_feats: Vec::new(),
+                });
+            } else if let Some(t_msgs) = build_clean_teacher_messages_q4(&msgs, &t) {
+                let Some((tp_ids, _)) =
+                    fit_qwen4_sequence(&tok, &t_msgs, &tools, "", "", &[], exp_tool, args.max_seq_len - resp_ids.len().min(args.max_seq_len / 2))
+                else {
+                    continue;
+                };
+                if tp_ids.len() + resp_ids.len() > args.max_seq_len {
+                    continue;
+                }
+                let mut t_full = tp_ids.clone();
+                t_full.extend_from_slice(resp_ids);
+                seqs.push(Q4Seq {
+                    task_id: tid,
+                    is_opsd: true,
+                    is_tool: !tools.is_empty(),
+                    passed: true,
+                    r_eff: 1.0,
+                    group_mu: 0.0,
+                    p_len: p_ids.len(),
+                    ids: f_ids,
+                    teacher_p_len: tp_ids.len(),
+                    teacher_ids: t_full,
+                    teacher_top_ids: Vec::new(),
+                    teacher_top_probs: Vec::new(),
+                    base_teacher_kl: Vec::new(),
+                    adv: args.opsd_weight,
+                    logps: Vec::new(),
+                    weights: Vec::new(),
+                    token_advs: Vec::new(),
+                    dh_top: Vec::new(),
+                    critic_feats: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if seqs.is_empty() {
+        return Err("No usable training sequences found for Qwen4 dream!".into());
+    }
+    let total_train_toks: usize = seqs.iter().map(|s| s.ids.len() - s.p_len).sum();
+    let total_ctx_toks: usize = seqs.iter().map(|s| s.ids.len()).sum();
+    let max_resp_rows = seqs
+        .iter()
+        .map(|s| s.ids.len() - s.p_len)
+        .chain(canaries.iter().map(|c| c.ids.len() - c.p_len))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    eprintln!(
+        "[qwen4-dream] Loaded {} sequences ({} RLVR, {} OPSD, {} total ctx tokens / {} response tokens, max_resp={})",
+        seqs.len(),
+        seqs.iter().filter(|s| !s.is_opsd).count(),
+        seqs.iter().filter(|s| s.is_opsd).count(),
+        total_ctx_toks,
+        total_train_toks,
+        max_resp_rows
+    );
+
+    // 4. Build symmetric 80 targets across all 40 layers (ZERO Coda bias!)
+    let rank = args.rank.max(4);
+    let k_sk_q = (rank * 2).min(64);
+    let mut targets: Vec<Q4TargetSpec> = Vec::with_capacity(n_layers * 2);
+    for l in 0..n_layers {
+        let attn_in = match engine.cfg.layer_kinds[l] {
+            Qwen4LayerKind::LinearAttention => engine.cfg.linear_num_value_heads * engine.cfg.linear_value_head_dim,
+            Qwen4LayerKind::FullAttention => engine.cfg.num_attention_heads * engine.cfg.head_dim,
+        };
+        let r0_a = args.r0.min(attn_in / 4);
+        let r0_s = args.r0.min(inter / 4);
+        targets.push(Q4TargetSpec {
+            layer_idx: l,
+            role: QWEN4_ROLE_ATTN_OUT,
+            out_f: h,
+            in_f: attn_in,
+            r0: r0_a,
+            k_sk: (r0_a + 16).max(k_sk_q),
+            key: layer_meta[l].attn_key.clone(),
+        });
+        targets.push(Q4TargetSpec {
+            layer_idx: l,
+            role: QWEN4_ROLE_SHARED_DOWN,
+            out_f: h,
+            in_f: inter,
+            r0: r0_s,
+            k_sk: (r0_s + 16).max(k_sk_q),
+            key: layer_meta[l].sh_key.clone(),
+        });
+    }
+    let max_g_cols = targets.iter().map(|t| t.k_sk).max().unwrap_or(80).max(k_sk_q);
+
+    // Allocate compact reusable GPU scratch (`O(1)` VRAM!)
+    let usc = engine.alloc_dream_unembed_scratch(128)?;
+    let eval_chunk = 256usize.min(engine.sc.max_rows);
+    let relay_chunk = args.relay_chunk.clamp(16, 256);
+    let sketch_chunk = eval_chunk;
+    let b = &*backend;
+    let d_x_buf = b.alloc_device(sketch_chunk * 4096 * 4)?;
+    let d_tmp_proj = b.alloc_device(sketch_chunk * max_g_cols * 4)?;
+    let d_g_rand = b.alloc_device(max_resp_rows * max_g_cols * 4)?;
+    let d_dy_buf = b.alloc_device(relay_chunk * h * 4)?;
+    let d_sh_act = b.alloc_device(relay_chunk * inter * 4)?;
+    let d_sh_mid = b.alloc_device(relay_chunk * inter * 4)?;
+    let d_sh_dx = b.alloc_device(relay_chunk * h * 4)?;
+    let w_tmp_elems = (h * inter).max(engine.cfg.num_experts * h).max(h * 4096);
+    let d_w_tmp = b.alloc_device(w_tmp_elems * 4)?;
+    let d_moe_gu = b.alloc_device(relay_chunk * 8 * 2 * inter * 4)?;
+    let d_moe_align = b.alloc_device(relay_chunk * 8 * 8 * 4)?;
+    let d_moe_gx_pair = b.alloc_device(relay_chunk * 8 * h * 4)?;
+    let neg_logits_host = vec![-20.0f32; relay_chunk * engine.cfg.num_experts];
+    let d_moe_neg_logits = alloc_upload_f32(b, &neg_logits_host, stream)?;
+    let d_moe_dx = b.alloc_device(relay_chunk * h * 4)?;
+    let d_moe_x = b.alloc_device(relay_chunk * h * 4)?;
+    let d_moe_route = b.alloc_device(relay_chunk * 16 * 4)?;
+    let pinned_stage = b.alloc_pinned((relay_chunk * 4096 * 4).max(8 * 1024 * 1024))?;
+
+    let mut layer_targets: Vec<Vec<Qwen4TargetSlot>> = (0..n_layers).map(|_| Vec::new()).collect();
+    for ts in &targets {
+        let d_sk = b.alloc_device(ts.in_f * ts.k_sk * 4)?;
+        b.zero_f32(d_sk, ts.in_f * ts.k_sk, stream)?;
+        layer_targets[ts.layer_idx].push(Qwen4TargetSlot {
+            role: ts.role,
+            out_f: ts.out_f,
+            in_f: ts.in_f,
+            r0: ts.r0,
+            rank,
+            d_u0: None,
+            d_q: None,
+            d_sk: Some(d_sk),
+            k_sk: ts.k_sk,
+            d_g: None,
+            d_r: None,
+        });
+    }
+
+    let make_empty_stash = || Qwen4LayerStash {
+        x_attn: Vec::new(),
+        inj_a: Vec::new(),
+        x_sh_act: Vec::new(),
+        sh_g: Vec::new(),
+        sh_u: Vec::new(),
+        sh_gate: Vec::new(),
+        inj_m: Vec::new(),
+        x_mixed_m: Vec::new(),
+        hyper_mid: Vec::new(),
+        mlp_hc_up: Vec::new(),
+        route: Vec::new(),
+    };
+    let mut ctx = Qwen4GpuStreamCtx {
+        op: Qwen4StreamOp::Phase0U0Sketch,
+        max_chunk: relay_chunk,
+        max_seq_rows: max_resp_rows,
+        max_g_cols,
+        layer_targets,
+        d_x_buf,
+        d_tmp_proj,
+        d_g_rand,
+        d_dy_buf,
+        d_sh_act,
+        d_sh_mid,
+        d_sh_dx,
+        d_w_tmp,
+        d_moe_gu,
+        d_moe_align,
+        d_moe_gx_pair,
+        d_moe_neg_logits,
+        d_moe_dx,
+        d_moe_x,
+        d_moe_route,
+        pinned_stage,
+        use_moe_vjp: true,
+        relay_active: args.relay != "off",
+        relay_skipped_pairs: 0,
+        stashes: (0..n_layers).map(|_| make_empty_stash()).collect(),
+        mlp_hc_norms,
+        router_f32_host,
+        seq_dh_top: Vec::new(),
+        seq_row_sqrt_w: Vec::new(),
+        seq_row_weights: Vec::new(),
+        capture_probe_dy: false,
+        probe_dy_attn: (0..n_layers).map(|_| Vec::new()).collect(),
+        probe_dy_sh_down: (0..n_layers).map(|_| Vec::new()).collect(),
+    };
+
+    let (used_b2, _) = backend.resident_vram_info().unwrap_or((0, 0));
+    let dream_extra_mib = used_b2.saturating_sub(used_b1) as f64 / 1048576.0;
+    eprintln!(
+        "[qwen4-dream] Dream GPU scratch allocated (80 targets across 40 layers): +{:.1} MiB extra VRAM!",
+        dream_extra_mib
+    );
+
+    let mut rng = Rng::new(2026_0404);
+    let fill_g_rand = |rng: &mut Rng, rows: usize, cols: usize, dst: DeviceBuf| -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = vec![0.0f32; rows * cols];
+        let sc = 1.0 / (cols as f32).sqrt();
+        for x in &mut g {
+            *x = rng.next_normal() * sc;
+        }
+        upload_f32(b, dst, &g, stream)?;
+        Ok(())
+    };
+
+    // =========================================================================
+    // PHASE 0: On-GPU Canary U0 Null-Space Sketch + Baseline Canary Logps/Routes
+    // =========================================================================
+    let t_p0 = Instant::now();
+    ctx.op = Qwen4StreamOp::Phase0U0Sketch;
+    for can in &mut canaries {
+        let nr = can.ids.len() - can.p_len;
+        fill_g_rand(&mut rng, nr, max_g_cols, ctx.d_g_rand)?;
+        let mut rtr = Qwen4RouteTrace::new(n_layers, can.ids.len());
+        let cap = engine.prefill_for_dream(
+            &can.ids,
+            can.p_len - 1,
+            can.ids.len() - 1,
+            false,
+            None,
+            None,
+            Some(&mut rtr),
+            None,
+            Some(&mut ctx),
+            Some(eval_chunk),
+        )?;
+        let targets_tok = &can.ids[can.p_len..];
+        let uout = engine.dream_unembed_top64(&usc, &cap.final_mixed, targets_tok, true)?;
+        can.base_logps = uout.logps;
+        can.base_top_ids = uout.top_ids;
+        can.base_top_probs = uout.top_probs;
+        can.base_route = Some(rtr);
+    }
+
+    // Orthonormalize U0 on CPU & upload d_u0; re-zero d_sk for Stage 1 Q_l sketch!
+    for l in 0..n_layers {
+        for slot in &mut ctx.layer_targets[l] {
+            if let Some(d_sk) = slot.d_sk {
+                let sk = download_f32(b, d_sk, slot.in_f * slot.k_sk, stream)?;
+                let (u_full, k_got) = qr_reduced(&sk, slot.in_f, slot.k_sk);
+                let r0_eff = slot.r0.min(k_got);
+                let mut u0 = vec![0.0f32; slot.in_f * r0_eff];
+                for r in 0..slot.in_f {
+                    for c_i in 0..r0_eff {
+                        u0[r * r0_eff + c_i] = u_full[r * k_got + c_i];
+                    }
+                }
+                slot.r0 = r0_eff;
+                if r0_eff > 0 {
+                    slot.d_u0 = Some(alloc_upload_f32(b, &u0, stream)?);
+                }
+                // Re-allocate / zero d_sk for Stage 1 Q_l sketch with k_sk_q columns
+                slot.k_sk = k_sk_q;
+                b.zero_f32(d_sk, slot.in_f * k_sk_q, stream)?;
+            }
+        }
+    }
+    eprintln!("[Phase 0] Canary U0 null-space ready in {:.2}s", t_p0.elapsed().as_secs_f64());
+
+    // =========================================================================
+    // STAGE 1: On-GPU Null-Space Q_l Sketch + Exact Top-64 Pullback (`dh_top`)
+    // =========================================================================
+    // Deterministic projection matrix for Closed-Form Token-Level Value Critic `V(s_t)` (`[H, 128]`)
+    let need_critic = args.critic_kappa > 0.0 || args.critic_diag;
+    let critic_proj: Vec<f32> = if need_critic {
+        let mut crng = Rng::new(0xC817_1C04);
+        let sc = 1.0f32 / (CRITIC_SKETCH as f32).sqrt();
+        (0..(h * CRITIC_SKETCH)).map(|_| crng.next_normal() * sc).collect()
+    } else {
+        Vec::new()
+    };
+
+    let t_s1 = Instant::now();
+    ctx.op = Qwen4StreamOp::Stage1QSketchFused;
+    let mut sum_ent = 0.0f64;
+    for seq in &mut seqs {
+        let nr = seq.ids.len() - seq.p_len;
+        fill_g_rand(&mut rng, nr, k_sk_q, ctx.d_g_rand)?;
+        let cap = engine.prefill_for_dream(
+            &seq.ids,
+            seq.p_len - 1,
+            seq.ids.len() - 1,
+            true,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut ctx),
+            Some(eval_chunk),
+        )?;
+        let targets_tok = &seq.ids[seq.p_len..];
+        let uout = engine.dream_unembed_top64(&usc, &cap.final_mixed, targets_tok, true)?;
+        seq.logps = uout.logps;
+
+        if need_critic && !seq.is_opsd {
+            // Sketch `cap.final_mixed [nr, H]` -> `[nr, 128]` + `[t/T, H_t, 1.0]` (strictly causal pre-token state!)
+            let mut feats = vec![0.0f32; nr * CRITIC_DIM];
+            let inv_t = 1.0f32 / (nr.max(1) as f32);
+            let n_thr = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(nr.max(1));
+            let rows_per = nr.div_ceil(n_thr).max(1);
+            let fm_sl = cap.final_mixed.as_slice();
+            let ent_sl = uout.entropies.as_slice();
+            let proj_sl = critic_proj.as_slice();
+            std::thread::scope(|scope| {
+                for (ti, f_chunk) in feats.chunks_mut(rows_per * CRITIC_DIM).enumerate() {
+                    let r0 = ti * rows_per;
+                    let cnt = f_chunk.len() / CRITIC_DIM;
+                    scope.spawn(move || {
+                        for lr in 0..cnt {
+                            let r = r0 + lr;
+                            let x = &fm_sl[r * h..(r + 1) * h];
+                            let dst = &mut f_chunk[lr * CRITIC_DIM..(lr + 1) * CRITIC_DIM];
+                            for d in 0..h {
+                                let xv = x[d];
+                                if xv == 0.0 { continue; }
+                                let prow = &proj_sl[d * CRITIC_SKETCH..(d + 1) * CRITIC_SKETCH];
+                                for j in 0..CRITIC_SKETCH {
+                                    dst[j] += xv * prow[j];
+                                }
+                            }
+                            // L2-normalize sketched state so ridge penalty is well-conditioned
+                            let nrm = l2_norm(&dst[..CRITIC_SKETCH]).max(1e-6);
+                            for j in 0..CRITIC_SKETCH {
+                                dst[j] /= nrm;
+                            }
+                            dst[CRITIC_SKETCH] = (r as f32) * inv_t;
+                            dst[CRITIC_SKETCH + 1] = ent_sl[r].min(6.0) / 6.0;
+                            dst[CRITIC_SKETCH + 2] = 1.0;
+                        }
+                    });
+                }
+            });
+            seq.critic_feats = feats;
+        }
+
+        if seq.is_opsd {
+            // Forward pass with clean Hindsight Teacher prompt on the exact same response tokens!
+            let t_cap = engine.prefill_for_dream(
+                &seq.teacher_ids,
+                seq.teacher_p_len - 1,
+                seq.teacher_ids.len() - 1,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(eval_chunk),
+            )?;
+            let t_out = engine.dream_unembed_top64(&usc, &t_cap.final_mixed, targets_tok, true)?;
+            let (weights, dh_top, ment) = compute_qwen4_distill_pullback_from_top64(
+                &uout.entropies,
+                &uout.top_ids,
+                &uout.top_probs,
+                &t_out.top_ids,
+                &t_out.top_probs,
+                &cap.final_hyper,
+                &cap.final_hc_up,
+                &final_hc_norm_w,
+                &host_unembed,
+                nr,
+                c,
+                h,
+                vocab,
+                eps,
+            );
+            // Cache teacher distribution + base KL for calibration
+            let mut base_kls = vec![0.0f32; nr];
+            for i in 0..nr {
+                let t_ids = &t_out.top_ids[i * 64..(i + 1) * 64];
+                let t_ps = &t_out.top_probs[i * 64..(i + 1) * 64];
+                let s_ids = &uout.top_ids[i * 64..(i + 1) * 64];
+                let s_ps = &uout.top_probs[i * 64..(i + 1) * 64];
+                let mut kl = 0.0f64;
+                for k in 0..64 {
+                    let tid = t_ids[k];
+                    if tid == u32::MAX {
+                        break;
+                    }
+                    let q = (t_ps[k] as f64).max(1e-12);
+                    let mut p = 1e-8f64;
+                    for j in 0..64 {
+                        if s_ids[j] == u32::MAX {
+                            break;
+                        }
+                        if s_ids[j] == tid {
+                            p = (s_ps[j] as f64).max(1e-12);
+                            break;
+                        }
+                    }
+                    kl += q * (q / p).ln();
+                }
+                base_kls[i] = kl.max(0.0) as f32;
+            }
+            seq.teacher_top_ids = t_out.top_ids;
+            seq.teacher_top_probs = t_out.top_probs;
+            seq.base_teacher_kl = base_kls;
+            seq.weights = weights;
+            seq.token_advs = vec![seq.adv; nr];
+            seq.dh_top = dh_top;
+            sum_ent += ment as f64;
+        } else {
+            let (weights, dh_top, ment) = compute_qwen4_pullback_from_top64(
+                &uout.entropies,
+                &uout.top_ids,
+                &uout.top_probs,
+                targets_tok,
+                &cap.final_hyper,
+                &cap.final_hc_up,
+                &final_hc_norm_w,
+                &host_unembed,
+                nr,
+                c,
+                h,
+                vocab,
+                eps,
+                args.entropy_alpha,
+            );
+            seq.weights = weights;
+            seq.token_advs = vec![seq.adv; nr];
+            seq.dh_top = dh_top;
+            sum_ent += ment as f64;
+        }
+    }
+
+    // Orthonormalize Q_l (re-projected orthogonal to U0) + allocate Woodbury (d_g, d_r)
+    let mut host_q: Vec<Vec<Vec<f32>>> = (0..n_layers).map(|_| Vec::new()).collect();
+    for l in 0..n_layers {
+        for slot in &mut ctx.layer_targets[l] {
+            let d_sk = slot.d_sk.take().unwrap();
+            let sk = download_f32(b, d_sk, slot.in_f * k_sk_q, stream)?;
+            let _ = b.free_device(d_sk);
+
+            // Re-project sketch out of U0 to guarantee machine-precision Canary null-space orthogonality!
+            let mut sk_clean = sk;
+            if let Some(d_u0) = slot.d_u0 {
+                let u0 = download_f32(b, d_u0, slot.in_f * slot.r0, stream)?;
+                // sk_clean -= U0 @ (U0^T @ sk_clean)
+                let mut u0t_sk = vec![0.0f64; slot.r0 * k_sk_q];
+                for i in 0..slot.in_f {
+                    for r in 0..slot.r0 {
+                        let uv = u0[i * slot.r0 + r] as f64;
+                        for j in 0..k_sk_q {
+                            u0t_sk[r * k_sk_q + j] += uv * (sk_clean[i * k_sk_q + j] as f64);
+                        }
+                    }
+                }
+                for i in 0..slot.in_f {
+                    for j in 0..k_sk_q {
+                        let mut sub = 0.0f64;
+                        for r in 0..slot.r0 {
+                            sub += (u0[i * slot.r0 + r] as f64) * u0t_sk[r * k_sk_q + j];
+                        }
+                        sk_clean[i * k_sk_q + j] -= sub as f32;
+                    }
+                }
+                let _ = b.free_device(d_u0);
+                slot.d_u0 = None;
+            }
+            let (q_mat, k_got) = qr_reduced(&sk_clean, slot.in_f, k_sk_q);
+            slot.rank = k_got;
+            if k_got > 0 {
+                slot.d_q = Some(alloc_upload_f32(b, &q_mat, stream)?);
+                let d_g = b.alloc_device(k_got * k_got * 4)?;
+                b.zero_f32(d_g, k_got * k_got, stream)?;
+                slot.d_g = Some(d_g);
+                let d_r = b.alloc_device(slot.out_f * k_got * 4)?;
+                b.zero_f32(d_r, slot.out_f * k_got, stream)?;
+                slot.d_r = Some(d_r);
+            }
+            host_q[l].push(q_mat);
+        }
+    }
+    eprintln!(
+        "[Stage 1] Null-Space Q_l + Top-64 Pullback done in {:.2}s (mean_ent={:.3})",
+        t_s1.elapsed().as_secs_f64(),
+        sum_ent / seqs.len().max(1) as f64
+    );
+
+    // =========================================================================
+    // OPTIONAL: Closed-Form Leave-One-Out Token-Level Value Critic `V(s_t)`!
+    // Unbiased token-level credit assignment: A_{i,t} = r_i - [(1 - kappa)*mu + kappa*V_loo(s_t)]
+    // =========================================================================
+    if need_critic {
+        let t_cr = Instant::now();
+        let rlvr_indices: Vec<usize> = seqs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_opsd && !s.critic_feats.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        if rlvr_indices.len() >= 8 {
+            let mut per_xtx: Vec<Vec<f64>> = Vec::with_capacity(rlvr_indices.len());
+            let mut per_xty: Vec<Vec<f64>> = Vec::with_capacity(rlvr_indices.len());
+            let mut tot_xtx = vec![0.0f64; CRITIC_DIM * CRITIC_DIM];
+            let mut tot_xty = vec![0.0f64; CRITIC_DIM];
+
+            for &si in &rlvr_indices {
+                let s = &seqs[si];
+                let nr = s.ids.len() - s.p_len;
+                let w_seq = 1.0f64 / (nr.max(1) as f64);
+                let y = s.r_eff as f64;
+                let mut xtx = vec![0.0f64; CRITIC_DIM * CRITIC_DIM];
+                let mut xty = vec![0.0f64; CRITIC_DIM];
+                // Subsample up to 128 evenly spaced rows per sequence for instant <50ms normal equations
+                let step = (nr / 128).max(1);
+                let mut n_used = 0usize;
+                let mut r = 0usize;
+                while r < nr {
+                    let f = &s.critic_feats[r * CRITIC_DIM..(r + 1) * CRITIC_DIM];
+                    for a in 0..CRITIC_DIM {
+                        let fa = f[a] as f64;
+                        xty[a] += fa * y;
+                        let row = &mut xtx[a * CRITIC_DIM..(a + 1) * CRITIC_DIM];
+                        for b_i in a..CRITIC_DIM {
+                            row[b_i] += fa * (f[b_i] as f64);
+                        }
+                    }
+                    n_used += 1;
+                    r += step;
+                }
+                let sc = w_seq * (nr as f64 / n_used.max(1) as f64);
+                for a in 0..CRITIC_DIM {
+                    xty[a] *= sc;
+                    tot_xty[a] += xty[a];
+                    for b_i in a..CRITIC_DIM {
+                        let v = xtx[a * CRITIC_DIM + b_i] * sc;
+                        xtx[a * CRITIC_DIM + b_i] = v;
+                        xtx[b_i * CRITIC_DIM + a] = v;
+                        tot_xtx[a * CRITIC_DIM + b_i] += v;
+                        if a != b_i {
+                            tot_xtx[b_i * CRITIC_DIM + a] += v;
+                        }
+                    }
+                }
+                per_xtx.push(xtx);
+                per_xty.push(xty);
+            }
+
+            let mean_diag = (0..CRITIC_DIM).map(|i| tot_xtx[i * CRITIC_DIM + i]).sum::<f64>() / CRITIC_DIM as f64;
+            let ridge = (mean_diag * 2.0).max(1e-2);
+            let mut auc25 = Vec::new();
+            let mut auc50 = Vec::new();
+            let mut auc75 = Vec::new();
+            let mut loo_g = vec![0.0f32; CRITIC_DIM * CRITIC_DIM];
+            let mut loo_rhs = vec![0.0f32; CRITIC_DIM];
+            let kappa = args.critic_kappa.clamp(0.0, 1.0);
+
+            for (idx, &si) in rlvr_indices.iter().enumerate() {
+                for j in 0..(CRITIC_DIM * CRITIC_DIM) {
+                    loo_g[j] = (tot_xtx[j] - per_xtx[idx][j]) as f32;
+                }
+                for d in 0..CRITIC_DIM {
+                    loo_g[d * CRITIC_DIM + d] += ridge as f32;
+                    loo_rhs[d] = (tot_xty[d] - per_xty[idx][d]) as f32;
+                }
+                let w = cholesky_solve(&loo_g, &loo_rhs, CRITIC_DIM, 1);
+                let s = &mut seqs[si];
+                let nr = s.ids.len() - s.p_len;
+                let mut preds = vec![0.0f32; nr];
+                for r in 0..nr {
+                    let f = &s.critic_feats[r * CRITIC_DIM..(r + 1) * CRITIC_DIM];
+                    let mut v = 0.0f32;
+                    for d in 0..CRITIC_DIM {
+                        v += f[d] * w[d];
+                    }
+                    preds[r] = v.clamp(0.0, 1.0);
+                }
+                auc25.push((preds[(nr / 4).min(nr - 1)], s.passed));
+                auc50.push((preds[(nr / 2).min(nr - 1)], s.passed));
+                auc75.push((preds[((nr * 3) / 4).min(nr - 1)], s.passed));
+                if kappa > 0.0 {
+                    for r in 0..nr {
+                        let base = (1.0 - kappa) * s.group_mu + kappa * preds[r];
+                        s.token_advs[r] = s.r_eff - base;
+                    }
+                }
+                s.critic_feats.clear();
+                s.critic_feats.shrink_to_fit();
+            }
+            eprintln!(
+                "[Qwen4 Critic] Leave-One-Out ridge V(s_t) on {} seqs in {:.2}s | AUC@25%={:.3}  AUC@50%={:.3}  AUC@75%={:.3} | applied kappa={:.2}",
+                rlvr_indices.len(),
+                t_cr.elapsed().as_secs_f64(),
+                roc_auc(&auc25),
+                roc_auc(&auc50),
+                roc_auc(&auc75),
+                kappa
+            );
+            if args.critic_diag {
+                engine.free_dream_unembed_scratch(usc);
+                return Ok(());
+            }
+        }
+    }
+
+    // =========================================================================
+    // OPTIONAL: `--relay-check N` Exact Finite-Difference Verification across 40 Layers!
+    // =========================================================================
+    if args.relay_check > 0 {
+        eprintln!("\n[Qwen4 --relay-check] Verifying Full-40L Method-B VJP against exact central finite differences...");
+        let check_layers: Vec<usize> = if args.relay_check_layers.is_empty() {
+            vec![39, 38, 37, 36, 35, 30, 24, 16, 8, 0]
+        } else {
+            args.relay_check_layers.iter().copied().filter(|&l| l < n_layers).collect()
+        };
+        let n_seq = args.relay_check.min(seqs.len());
+        let fd_eps = 2e-3f32;
+        let d_delta = b.alloc_device(max_resp_rows * h * 4)?;
+
+        // Also test MoE VJP ON vs OFF (when relay_check_dirs == 0, skip random probes for speed!)
+        let mut stats: BTreeMap<(usize, u8), (f64, f64, f64, f64, usize)> = BTreeMap::new();
+        for si in 0..n_seq {
+            let seq = &seqs[si];
+            let nr = seq.ids.len() - seq.p_len;
+            let targets_tok = &seq.ids[seq.p_len..];
+
+            // Compute EXACT RLVR `dh_top` (`d/dH sum_t logp(target_t)`) regardless of whether seq is OPSD or RLVR!
+            let cap_base = engine.prefill_for_dream(
+                &seq.ids,
+                seq.p_len - 1,
+                seq.ids.len() - 1,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(relay_chunk),
+            )?;
+            let u_base = engine.dream_unembed_top64(&usc, &cap_base.final_mixed, targets_tok, true)?;
+            let (_w_rl, dh_top_rlvr, _) = compute_qwen4_pullback_from_top64(
+                &u_base.entropies,
+                &u_base.top_ids,
+                &u_base.top_probs,
+                targets_tok,
+                &cap_base.final_hyper,
+                &cap_base.final_hc_up,
+                &final_hc_norm_w,
+                &host_unembed,
+                nr,
+                c,
+                h,
+                vocab,
+                eps,
+                0.0,
+            );
+
+            // 1. Run Method-B backward relay with capture_probe_dy = true & record exact baseline routes!
+            ctx.op = Qwen4StreamOp::Stage2BWoodbury;
+            ctx.capture_probe_dy = true;
+            for l in 0..n_layers {
+                ctx.probe_dy_attn[l].clear();
+                ctx.probe_dy_sh_down[l].clear();
+            }
+            ctx.seq_dh_top = dh_top_rlvr;
+            ctx.seq_row_sqrt_w = vec![1.0f32; nr];
+            ctx.seq_row_weights = vec![1.0f32; nr];
+            let mut base_rt = Qwen4RouteTrace::new(n_layers, seq.ids.len());
+            let _ = engine.prefill_for_dream(
+                &seq.ids,
+                seq.p_len - 1,
+                seq.ids.len() - 1,
+                false,
+                None,
+                None,
+                Some(&mut base_rt),
+                None,
+                Some(&mut ctx),
+                Some(relay_chunk),
+            )?;
+            ctx.capture_probe_dy = false;
+
+            // 2. For each layer & role, test along Method-B direction + random directions with frozen routes!
+            for &l in &check_layers {
+                for &role in &[QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_SHARED_DOWN] {
+                    let g_pred = if role == QWEN4_ROLE_ATTN_OUT {
+                        &ctx.probe_dy_attn[l]
+                    } else {
+                        &ctx.probe_dy_sh_down[l]
+                    };
+                    let g_norm = l2_norm(g_pred) as f64;
+                    if g_norm < 1e-10 {
+                        continue;
+                    }
+                    // Probe 1: unit direction along g_pred -> exact <g_true, g_pred / ||g_pred||>
+                    let mut u_dir: Vec<f32> = g_pred.iter().map(|&v| v / (g_norm as f32)).collect();
+                    upload_f32(b, d_delta, &u_dir, stream)?;
+                    let cap_p = engine.prefill_for_dream(
+                        &seq.ids,
+                        seq.p_len - 1,
+                        seq.ids.len() - 1,
+                        false,
+                        None,
+                        Some(Qwen4DreamInject { layer_idx: l, role, d_delta, eps: fd_eps }),
+                        None,
+                        Some(&base_rt),
+                        None,
+                        Some(relay_chunk),
+                    )?;
+                    let lp_p = engine.dream_unembed_top64(&usc, &cap_p.final_mixed, targets_tok, false)?.logps;
+                    let cap_m = engine.prefill_for_dream(
+                        &seq.ids,
+                        seq.p_len - 1,
+                        seq.ids.len() - 1,
+                        false,
+                        None,
+                        Some(Qwen4DreamInject { layer_idx: l, role, d_delta, eps: -fd_eps }),
+                        None,
+                        Some(&base_rt),
+                        None,
+                        Some(relay_chunk),
+                    )?;
+                    let lp_m = engine.dream_unembed_top64(&usc, &cap_m.final_mixed, targets_tok, false)?.logps;
+                    let fd_along: f64 = lp_p
+                        .iter()
+                        .zip(lp_m.iter())
+                        .map(|(&a, &b)| (a as f64 - b as f64) / (2.0 * fd_eps as f64))
+                        .sum();
+
+                    // Also test K random Gaussian probes (with ||z|| = sqrt(nr) so signal >> BF16 floor!)
+                    let k_dirs = args.relay_check_dirs;
+                    let mut sum_fd_sq = 0.0f64;
+                    let mut sum_pred_sq = 0.0f64;
+                    let mut sum_dot = 0.0f64;
+                    let z_scale = (nr as f32).sqrt();
+                    for _ in 0..k_dirs {
+                        for x in &mut u_dir {
+                            *x = rng.next_normal();
+                        }
+                        let rn = l2_norm(&u_dir).max(1e-8);
+                        let mul = z_scale / rn;
+                        for x in &mut u_dir {
+                            *x *= mul;
+                        }
+                        upload_f32(b, d_delta, &u_dir, stream)?;
+                        let cp = engine.prefill_for_dream(
+                            &seq.ids,
+                            seq.p_len - 1,
+                            seq.ids.len() - 1,
+                            false,
+                            None,
+                            Some(Qwen4DreamInject { layer_idx: l, role, d_delta, eps: fd_eps }),
+                            None,
+                            Some(&base_rt),
+                            None,
+                            Some(relay_chunk),
+                        )?;
+                        let lpp = engine.dream_unembed_top64(&usc, &cp.final_mixed, targets_tok, false)?.logps;
+                        let cm = engine.prefill_for_dream(
+                            &seq.ids,
+                            seq.p_len - 1,
+                            seq.ids.len() - 1,
+                            false,
+                            None,
+                            Some(Qwen4DreamInject { layer_idx: l, role, d_delta, eps: -fd_eps }),
+                            None,
+                            Some(&base_rt),
+                            None,
+                            Some(relay_chunk),
+                        )?;
+                        let lpm = engine.dream_unembed_top64(&usc, &cm.final_mixed, targets_tok, false)?.logps;
+                        let fd_z: f64 = lpp
+                            .iter()
+                            .zip(lpm.iter())
+                            .map(|(&a, &b)| (a as f64 - b as f64) / (2.0 * fd_eps as f64))
+                            .sum();
+                        let pred_z: f64 = g_pred
+                            .iter()
+                            .zip(u_dir.iter())
+                            .map(|(&a, &b)| (a as f64) * (b as f64))
+                            .sum();
+                        sum_fd_sq += fd_z * fd_z;
+                        sum_pred_sq += pred_z * pred_z;
+                        sum_dot += pred_z * fd_z;
+                    }
+                    let rand_cos = if k_dirs > 0 && sum_pred_sq > 1e-18 && sum_fd_sq > 1e-18 {
+                        sum_dot / (sum_pred_sq.sqrt() * sum_fd_sq.sqrt())
+                    } else {
+                        0.0
+                    };
+                    // Using `E[<g_true, z>^2] = (z_scale^2 / D) ||g_true||^2` -> unbiased ||g_true||!
+                    let est_true_norm = if k_dirs > 0 {
+                        ((sum_fd_sq / k_dirs as f64) * (u_dir.len() as f64) / (z_scale as f64 * z_scale as f64)).sqrt()
+                    } else {
+                        g_norm
+                    };
+                    let cos_along = (fd_along / est_true_norm.max(1e-12)).clamp(-1.0, 1.0);
+                    let e = stats.entry((l, role)).or_insert((0.0, 0.0, 0.0, 0.0, 0));
+                    e.0 += g_norm;
+                    e.1 += fd_along;
+                    e.2 += fd_along / g_norm;
+                    e.3 += if k_dirs > 0 { cos_along } else { rand_cos };
+                    e.4 += 1;
+                }
+            }
+        }
+        let _ = b.free_device(d_delta);
+
+        eprintln!("  Layer | Role       |  ||g_pred|| |     fd_along | fd_along/||g|| |   est_cos");
+        eprintln!("  ------+------------+-------------+--------------+----------------+----------");
+        for ((l, role), (s_gn, s_fd, s_rat, s_cos, cnt)) in &stats {
+            let rname = if *role == QWEN4_ROLE_ATTN_OUT { "AttnOut   " } else { "SharedDown" };
+            let n = *cnt as f64;
+            eprintln!(
+                "  L{:02}   | {} | {:11.3} | {:+12.3} | {:+14.4} | {:+9.4}",
+                l,
+                rname,
+                s_gn / n,
+                s_fd / n,
+                s_rat / n,
+                s_cos / n
+            );
+        }
+        engine.free_dream_unembed_scratch(usc);
+        return Ok(());
+    }
+
+    // =========================================================================
+    // STAGE 2B: Full-40L Method-B Token-Local VJP + On-GPU Woodbury `(G, R)`
+    // =========================================================================
+    let t_s2 = Instant::now();
+    ctx.op = Qwen4StreamOp::Stage2BWoodbury;
+    let mut s2_toks = 0usize;
+    for (si, seq) in seqs.iter().enumerate() {
+        let nr = seq.ids.len() - seq.p_len;
+        let seq_norm = 1.0f32 / (nr.max(1) as f32);
+        ctx.seq_dh_top = seq.dh_top.clone();
+        // Exact Weighted Least Squares Woodbury:
+        //   X_w = sqrt(w_t / nr) * X   -->  G = sum_i (1/nr_i) sum_t w_{i,t} X X^T
+        //   Y_w = adv_t * sqrt(w_t / nr) * dy  -->  R = sum_i (1/nr_i) sum_t adv_t w_{i,t} dy X^T
+        // Gives exact 1:1 per-sequence leverage across short Tool (280 tok) & long Code (1,350 tok)!
+        ctx.seq_row_sqrt_w = (0..nr)
+            .map(|i| (seq.weights[i].max(0.0) * seq_norm).sqrt())
+            .collect();
+        ctx.seq_row_weights = (0..nr)
+            .map(|i| seq.token_advs[i] * ctx.seq_row_sqrt_w[i])
+            .collect();
+        let _ = engine.prefill_for_dream(
+            &seq.ids,
+            seq.p_len - 1,
+            seq.ids.len() - 1,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut ctx),
+            Some(relay_chunk),
+        )?;
+        s2_toks += nr;
+        if (si + 1) % 20 == 0 || si + 1 == seqs.len() {
+            let dt = t_s2.elapsed().as_secs_f64().max(1e-6);
+            eprintln!(
+                "  [Stage 2B] {}/{} seqs ({} resp tok) in {:.1}s ({:.0} resp tok/s)",
+                si + 1,
+                seqs.len(),
+                s2_toks,
+                dt,
+                s2_toks as f64 / dt
+            );
+        }
+    }
+
+    // Solve closed-form Woodbury `G @ C^T = R^T` + Eckart-Young SVD compression to `rank` + 1% norm!
+    let mut adapters: Vec<LowRankAdapter> = Vec::with_capacity(n_layers * 2);
+    for l in 0..n_layers {
+        for (si, slot) in ctx.layer_targets[l].iter_mut().enumerate() {
+            let k_got = slot.rank;
+            if k_got == 0 {
+                continue;
+            }
+            let d_g = slot.d_g.take().unwrap();
+            let d_r = slot.d_r.take().unwrap();
+            let mut g_mat = download_f32(b, d_g, k_got * k_got, stream)?;
+            let r_mat = download_f32(b, d_r, slot.out_f * k_got, stream)?; // [out_f, k_got]
+            let _ = b.free_device(d_g);
+            let _ = b.free_device(d_r);
+            if let Some(d_q) = slot.d_q.take() {
+                let _ = b.free_device(d_q);
+            }
+
+            // Ridge regularization: lambda = 0.05 * mean_diag(G)
+            let mut diag_sum = 0.0f64;
+            for i in 0..k_got {
+                diag_sum += g_mat[i * k_got + i] as f64;
+            }
+            let ridge = ((diag_sum / k_got as f64) * 0.05).max(1e-4) as f32;
+            for i in 0..k_got {
+                g_mat[i * k_got + i] += ridge;
+            }
+
+            // Transpose R [out_f, k_got] -> R_t [k_got, out_f] for `cholesky_solve(G, R_t)`
+            let mut r_t = vec![0.0f32; k_got * slot.out_f];
+            for o in 0..slot.out_f {
+                for j in 0..k_got {
+                    r_t[j * slot.out_f + o] = r_mat[o * k_got + j];
+                }
+            }
+            let c_t = cholesky_solve(&g_mat, &r_t, k_got, slot.out_f); // [k_got, out_f]
+            let (mut a_mat, mut b_mat, r_out) =
+                svd_compress_woodbury(&host_q[l][si], &c_t, slot.in_f, slot.out_f, k_got, rank);
+
+            // Unit-normalize ||B||_F == 0.01 * ||W||_F (exact 1% weight step scale)
+            let w_norm = if slot.role == QWEN4_ROLE_ATTN_OUT {
+                layer_meta[l].attn_norm
+            } else {
+                layer_meta[l].sh_norm
+            };
+            let b_norm = l2_norm(&b_mat);
+            if b_norm.is_finite() && b_norm > 1e-12 && a_mat.iter().all(|v| v.is_finite()) && b_mat.iter().all(|v| v.is_finite()) {
+                let target_b = 0.01 * w_norm;
+                let sc = target_b / b_norm;
+                for v in &mut b_mat {
+                    *v *= sc;
+                }
+            } else {
+                a_mat.fill(0.0);
+                b_mat.fill(0.0);
+            }
+
+            let (role_enum, key) = if slot.role == QWEN4_ROLE_ATTN_OUT {
+                (TargetRole::Qwen4AttnOut, layer_meta[l].attn_key.clone())
+            } else {
+                (TargetRole::Qwen4SharedDown, layer_meta[l].sh_key.clone())
+            };
+            adapters.push(LowRankAdapter {
+                key,
+                layer_idx: l,
+                role: role_enum,
+                out_f: slot.out_f,
+                in_f: slot.in_f,
+                rank: r_out,
+                a: a_mat,
+                b: b_mat,
+            });
+        }
+    }
+    eprintln!(
+        "[Stage 2B] Full-40L Method-B VJP + Woodbury solved {} LoRA targets (rank={}) in {:.2}s",
+        adapters.len(),
+        rank,
+        t_s2.elapsed().as_secs_f64()
+    );
+
+    // =========================================================================
+    // STAGE 3: Symmetric 8-Block Equal-KL Huberized Non-Negative Method X QP
+    // =========================================================================
+    let t_s3 = Instant::now();
+    // 8 symmetric blocks of 5 layers each across ALL 40 layers (ZERO Coda bias!)
+    let blocks: Vec<Q4DepthBlock> = vec![
+        Q4DepthBlock { name: "B0_L00-04", layers: (0..5).collect(), probe_eps: 0.30 },
+        Q4DepthBlock { name: "B1_L05-09", layers: (5..10).collect(), probe_eps: 0.30 },
+        Q4DepthBlock { name: "B2_L10-14", layers: (10..15).collect(), probe_eps: 0.30 },
+        Q4DepthBlock { name: "B3_L15-19", layers: (15..20).collect(), probe_eps: 0.30 },
+        Q4DepthBlock { name: "B4_L20-24", layers: (20..25).collect(), probe_eps: 0.30 },
+        Q4DepthBlock { name: "B5_L25-29", layers: (25..30).collect(), probe_eps: 0.30 },
+        Q4DepthBlock { name: "B6_L30-34", layers: (30..35).collect(), probe_eps: 0.30 },
+        Q4DepthBlock { name: "B7_L35-39", layers: (35..40).collect(), probe_eps: 0.30 },
+    ];
+    let n_blk = blocks.len();
+
+    // Select up to 32 strictly PAIRED, balanced calibration sequences (matched +adv/-adv per task,
+    // stratified across Tool & Code tasks, plus OPSD episodes if present) so Stage 3/4 measures
+    // true zero-sum contrastive preference gain rather than unbalanced length/entropy drift!
+    let mut cal_indices: Vec<usize> = Vec::new();
+    {
+        let mut by_tid: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut opsd_idx: Vec<usize> = Vec::new();
+        for (i, s) in seqs.iter().enumerate() {
+            if s.is_opsd {
+                opsd_idx.push(i);
+            } else {
+                by_tid.entry(s.task_id.as_str()).or_default().push(i);
+            }
+        }
+        let mut tool_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut code_pairs: Vec<(usize, usize)> = Vec::new();
+        for idxs in by_tid.values() {
+            let best_pos = idxs.iter().copied().filter(|&i| seqs[i].adv > 0.0).max_by(|&a, &b| seqs[a].adv.total_cmp(&seqs[b].adv));
+            let best_neg = idxs.iter().copied().filter(|&i| seqs[i].adv < 0.0).min_by(|&a, &b| seqs[a].adv.total_cmp(&seqs[b].adv));
+            if let (Some(p), Some(n)) = (best_pos, best_neg) {
+                if seqs[p].is_tool {
+                    tool_pairs.push((p, n));
+                } else {
+                    code_pairs.push((p, n));
+                }
+            }
+        }
+        let max_pairs: usize = if opsd_idx.is_empty() { 16 } else { 10 };
+        let half = max_pairs / 2;
+        let take_tool = tool_pairs.len().min(half.max(max_pairs.saturating_sub(code_pairs.len())));
+        let take_code = code_pairs.len().min(max_pairs.saturating_sub(take_tool));
+        let pick_even = |v: &[(usize, usize)], k: usize, out: &mut Vec<usize>| {
+            if k == 0 || v.is_empty() {
+                return;
+            }
+            let stride = v.len() as f64 / k as f64;
+            for j in 0..k {
+                let (p, n) = v[((j as f64 * stride) as usize).min(v.len() - 1)];
+                out.push(p);
+                out.push(n);
+            }
+        };
+        pick_even(&tool_pairs, take_tool, &mut cal_indices);
+        pick_even(&code_pairs, take_code, &mut cal_indices);
+        for &oi in opsd_idx.iter().take(32usize.saturating_sub(cal_indices.len())) {
+            cal_indices.push(oi);
+        }
+        if cal_indices.is_empty() {
+            let n = seqs.len().min(32);
+            let stride = seqs.len() as f64 / n.max(1) as f64;
+            for j in 0..n {
+                cal_indices.push(((j as f64 * stride) as usize).min(seqs.len() - 1));
+            }
+        }
+    }
+    let cal_seqs: Vec<&Q4Seq> = cal_indices.iter().map(|&i| &seqs[i]).collect();
+
+    let use_frozen_s3 = args.routes != "live";
+    let mut cal_routes: Vec<Option<Qwen4RouteTrace>> = Vec::with_capacity(cal_seqs.len());
+    if use_frozen_s3 {
+        for seq in &cal_seqs {
+            let mut rtr = Qwen4RouteTrace::new(n_layers, seq.ids.len());
+            let _ = engine.prefill_for_dream(
+                &seq.ids,
+                seq.p_len - 1,
+                seq.ids.len() - 1,
+                false,
+                None,
+                None,
+                Some(&mut rtr),
+                None,
+                None,
+                Some(eval_chunk),
+            )?;
+            cal_routes.push(Some(rtr));
+        }
+    } else {
+        cal_routes.resize_with(cal_seqs.len(), || None);
+    }
+
+    let mut lora_gpu = build_qwen4_lora_gpu(b, &adapters, n_layers, engine.sc.max_rows, stream)?;
+
+    // Probe each block independently -> equalize KL curvature -> solve NNQP!
+    let mut blk_gain = vec![0.0f64; n_blk];
+    let mut blk_kl = vec![0.0f64; n_blk];
+    let mut blk_eps = vec![0.0f64; n_blk];
+    eprintln!("[Stage 3] Probing {} symmetric depth blocks (routes={})...", n_blk, if use_frozen_s3 { "frozen" } else { "live" });
+    for (bi, blk) in blocks.iter().enumerate() {
+        let mut sc = vec![0.0f32; n_layers];
+        for &l in &blk.layers {
+            sc[l] = blk.probe_eps;
+        }
+        let (gain, kl_full, kl_t1, flip) = eval_qwen4_candidate(
+            &mut engine,
+            &usc,
+            &mut lora_gpu,
+            &sc,
+            &canaries,
+            &cal_seqs,
+            &cal_routes,
+            use_frozen_s3,
+            eval_chunk,
+        )?;
+        blk_gain[bi] = gain;
+        blk_kl[bi] = kl_full.max(kl_t1).max(1e-9);
+        blk_eps[bi] = blk.probe_eps as f64;
+        let g_per_sqrt_kl = gain / blk_kl[bi].sqrt();
+        eprintln!(
+            "  {} (eps={:.2}): gain={:+.5}  can_kl_full={:.6}  can_kl_t1={:.6}  g/sqrt(KL)={:+.4}  flip={:.2}%",
+            blk.name,
+            blk.probe_eps,
+            gain,
+            kl_full,
+            kl_t1,
+            g_per_sqrt_kl,
+            flip * 100.0
+        );
+    }
+
+    // Build Equal-KL diagonal + slight pairwise regularization NNQP:
+    //   Maximize sum_i (gain_i / eps_i) * s_i  subject to  sum_i (kl_i / eps_i^2) * s_i^2 <= budget, s_i >= 0
+    // In normalized KL coordinates u_i = s_i * sqrt(kl_i) / eps_i:
+    //   slope_i = gain_i / sqrt(kl_i), H = I (plus small 0.05 off-diagonal safety coupling)
+    let mut h_mat = vec![0.0f64; n_blk * n_blk];
+    let mut rhs = vec![0.0f64; n_blk];
+    for i in 0..n_blk {
+        rhs[i] = (blk_gain[i] / blk_kl[i].sqrt()).max(0.0);
+        for j in 0..n_blk {
+            h_mat[i * n_blk + j] = if i == j { 1.0 } else { 0.05 };
+        }
+    }
+    let u_opt = solve_nnqp(&h_mat, &rhs, n_blk, 2000);
+    let mut base_blk_scales = vec![0.0f32; n_blk];
+    let u_norm: f64 = u_opt.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if u_norm > 1e-12 {
+        let target_sqrt_kl = (args.max_can_kl as f64).sqrt();
+        for i in 0..n_blk {
+            let u_i = u_opt[i] / u_norm * target_sqrt_kl;
+            base_blk_scales[i] = (u_i * blk_eps[i] / blk_kl[i].sqrt()) as f32;
+        }
+    }
+    eprintln!(
+        "[Stage 3] NNQP solved in {:.2}s | raw block scales: {:?}",
+        t_s3.elapsed().as_secs_f64(),
+        base_blk_scales.iter().map(|&x| (x * 1000.0).round() / 1000.0).collect::<Vec<_>>()
+    );
+
+    // =========================================================================
+    // STAGE 4: Hard Canary KL Ray Line Search + Live-Route & BF16 Serve-Time Audit!
+    // =========================================================================
+    let t_s4 = Instant::now();
+    let taus: [f32; 11] = [0.0, 0.125, 0.25, 0.4, 0.6, 0.8, 1.0, 1.25, 1.6, 2.0, 2.6];
+    let mut best_tau = 0.0f32;
+    let mut best_gain = 0.0f64;
+    let mut best_kl_full = 0.0f64;
+    let mut best_kl_t1 = 0.0f64;
+    let mut best_flip = 0.0f64;
+
+    eprintln!(
+        "[Stage 4] Hard Canary KL ray line search (max_can_kl={:.5}, eval_routes={})...",
+        args.max_can_kl,
+        if use_frozen_s3 { "frozen + live audit" } else { "live" }
+    );
+    for &tau in &taus {
+        if tau == 0.0 {
+            continue;
+        }
+        let mut sc = vec![0.0f32; n_layers];
+        for (bi, blk) in blocks.iter().enumerate() {
+            for &l in &blk.layers {
+                sc[l] = base_blk_scales[bi] * tau;
+            }
+        }
+        let (gain, kl_full, kl_t1, flip) = eval_qwen4_candidate(
+            &mut engine,
+            &usc,
+            &mut lora_gpu,
+            &sc,
+            &canaries,
+            &cal_seqs,
+            &cal_routes,
+            use_frozen_s3,
+            eval_chunk,
+        )?;
+        let kl_eff = kl_full.max(kl_t1);
+        let ok = kl_eff <= args.max_can_kl as f64;
+        eprintln!(
+            "  tau={:.3}: gain={:+.5}  can_kl_full={:.6}  can_kl_t1={:.6}  flip={:.2}%  {}",
+            tau,
+            gain,
+            kl_full,
+            kl_t1,
+            flip * 100.0,
+            if ok { "OK" } else { "OVER_KL" }
+        );
+        if ok && gain > best_gain {
+            best_tau = tau;
+            best_gain = gain;
+            best_kl_full = kl_full;
+            best_kl_t1 = kl_t1;
+            best_flip = flip;
+        }
+    }
+
+    let mut final_layer_scales = vec![0.0f32; n_layers];
+    for (bi, blk) in blocks.iter().enumerate() {
+        for &l in &blk.layers {
+            final_layer_scales[l] = base_blk_scales[bi] * best_tau;
+        }
+    }
+
+    // Live-route audit: guard against actual divergence (live_gain <= 0 or live_kl > max(0.012, 8*max_can_kl))
+    // without crushing tau below Qwen4's ~0.003 discrete 256-expert top-8 routing floor!
+    let mut live_audit_gain = best_gain;
+    let mut live_audit_kl_full = best_kl_full;
+    let mut live_audit_kl_t1 = best_kl_t1;
+    let mut live_audit_flip = best_flip;
+    let live_kl_cap = ((args.max_can_kl as f64) * 8.0).max(0.012);
+    if best_tau > 0.0 && use_frozen_s3 {
+        let mut cur_tau = best_tau;
+        for _attempt in 0..4 {
+            for (bi, blk) in blocks.iter().enumerate() {
+                for &l in &blk.layers {
+                    final_layer_scales[l] = base_blk_scales[bi] * cur_tau;
+                }
+            }
+            let (lg, lkf, lkt, lfl) = eval_qwen4_candidate(
+                &mut engine,
+                &usc,
+                &mut lora_gpu,
+                &final_layer_scales,
+                &canaries,
+                &cal_seqs,
+                &cal_routes,
+                false,
+                eval_chunk,
+            )?;
+            live_audit_gain = lg;
+            live_audit_kl_full = lkf;
+            live_audit_kl_t1 = lkt;
+            live_audit_flip = lfl;
+            let live_ok = lg > 0.0 && lkf <= live_kl_cap && lkt <= live_kl_cap * 2.5;
+            eprintln!(
+                "[Stage 4 Live-Route Audit] tau={:.3}: gain={:+.5}  live_kl_full={:.6}  live_kl_t1={:.6}  top8_flip={:.2}%  {}",
+                cur_tau,
+                lg,
+                lkf,
+                lkt,
+                lfl * 100.0,
+                if live_ok { "SAFE" } else { "BACKOFF_0.5X" }
+            );
+            best_tau = cur_tau;
+            if live_ok {
+                break;
+            }
+            cur_tau *= 0.5;
+        }
+    }
+
+    free_qwen4_lora_gpu(b, lora_gpu);
+
+    // Export BF16 overlay `.safetensors` (only non-zero finite adapters; stacked with `--init-overlay` if provided!)
+    let mut nz_adapters: Vec<LowRankAdapter> = Vec::new();
+    let mut nz_scales: Vec<f32> = Vec::new();
+    for ad in &adapters {
+        let sc = final_layer_scales[ad.layer_idx];
+        if sc.is_finite() && sc.abs() > 1e-8 && ad.a.iter().all(|v| v.is_finite()) && ad.b.iter().all(|v| v.is_finite()) {
+            nz_adapters.push(ad.clone());
+            nz_scales.push(sc);
+        }
+    }
+    let (export_adapters, export_scales) = if let Some(ref prev_map) = init_ov {
+        let q4_only: HashMap<String, (usize, usize, usize, Vec<f32>, Vec<f32>)> = prev_map
+            .iter()
+            .filter(|(k, _)| k.starts_with("model.language_model."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if q4_only.is_empty() {
+            (nz_adapters, nz_scales)
+        } else {
+            stack_with_prev_overlay(&q4_only, &nz_adapters, &nz_scales)
+        }
+    } else {
+        (nz_adapters, nz_scales)
+    };
+
+    let mut meta = BTreeMap::new();
+    meta.insert("tsuki_engine".into(), "qwen4-35b-a3b".into());
+    meta.insert("tsuki_method".into(), "full40l_method_b_woodbury".into());
+    meta.insert("best_tau".into(), format!("{best_tau:.4}"));
+    meta.insert("cal_gain".into(), format!("{best_gain:.6}"));
+    meta.insert("live_gain".into(), format!("{live_audit_gain:.6}"));
+    meta.insert("can_kl_full".into(), format!("{best_kl_full:.6}"));
+    meta.insert("live_kl_full".into(), format!("{live_audit_kl_full:.6}"));
+    meta.insert("live_top8_flip".into(), format!("{live_audit_flip:.5}"));
+    meta.insert("train_seqs".into(), format!("{}", seqs.len()));
+    meta.insert("train_tokens".into(), format!("{total_train_toks}"));
+
+    let n_bytes = save_overlay_safetensors(&args.out_overlay, &export_adapters, &export_scales, &meta)?;
+
+    // Save companion summary.json (100% compatible with `tsuki promote` & Morning Report!)
+    let summary_path = args.out_overlay.with_file_name("summary.json");
+    let mut sum_blk_kl_est = 0.0f64;
+    let blk_kl_est: Vec<f64> = (0..n_blk)
+        .map(|bi| {
+            let sc = (base_blk_scales[bi] * best_tau) as f64;
+            let k = blk_kl[bi] * (sc / blk_eps[bi].max(1e-6)).powi(2);
+            sum_blk_kl_est += k;
+            k
+        })
+        .collect();
+    let block_shares: Vec<Value> = blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, blk)| {
+            let share_pct = if sum_blk_kl_est > 1e-12 {
+                100.0 * blk_kl_est[bi] / sum_blk_kl_est
+            } else {
+                0.0
+            };
+            serde_json::json!({
+                "block": blk.name,
+                "name": blk.name,
+                "layers": blk.layers,
+                "probe_gain": blk_gain[bi],
+                "probe_kl": blk_kl[bi],
+                "fisher_snr": blk_gain[bi] / blk_kl[bi].sqrt(),
+                "kl_share_pct": share_pct,
+                "final_scale": base_blk_scales[bi] * best_tau,
+            })
+        })
+        .collect();
+    let live_within_kl = live_audit_kl_full <= live_kl_cap && live_audit_gain > 0.0;
+    let summary = serde_json::json!({
+        "engine": "qwen4-35b-a3b",
+        "model_dir": args.model_dir.to_string_lossy(),
+        "out_overlay": args.out_overlay.to_string_lossy(),
+        "overlay_bytes": n_bytes,
+        "n_targets": export_adapters.len(),
+        "train_seqs": seqs.len(),
+        "train_tokens": total_train_toks,
+        "extra_vram_mib": dream_extra_mib,
+        "best_tau": best_tau,
+        "best_surr": live_audit_gain.max(0.0).max(best_gain),
+        "cal_gain": best_gain,
+        "canary_k3_kl": live_audit_kl_full,
+        "can_kl_full": best_kl_full,
+        "can_kl_tok1": best_kl_t1,
+        "live_audit_gain": live_audit_gain,
+        "live_audit_kl_full": live_audit_kl_full,
+        "live_audit_kl_tok1": live_audit_kl_t1,
+        "live_audit_flip": live_audit_flip,
+        "audit_bf16_bake": {
+            "within_kl": live_within_kl,
+            "live_kl_full": live_audit_kl_full,
+            "live_top8_flip": live_audit_flip,
+        },
+        "elapsed_secs": t_total.elapsed().as_secs_f64(),
+        "blocks": block_shares,
+    });
+    std::fs::write(&summary_path, serde_json::to_string_pretty(&summary)?)?;
+
+    // Free remaining GPU scratch cleanly
+    engine.free_dream_unembed_scratch(usc);
+    let _ = b.free_device(ctx.d_x_buf);
+    let _ = b.free_device(ctx.d_tmp_proj);
+    let _ = b.free_device(ctx.d_g_rand);
+    let _ = b.free_device(ctx.d_dy_buf);
+    let _ = b.free_device(ctx.d_sh_act);
+    let _ = b.free_device(ctx.d_sh_mid);
+    let _ = b.free_device(ctx.d_sh_dx);
+    let _ = b.free_device(ctx.d_w_tmp);
+    let _ = b.free_device(ctx.d_moe_gu);
+    let _ = b.free_device(ctx.d_moe_align);
+    let _ = b.free_device(ctx.d_moe_gx_pair);
+    let _ = b.free_device(ctx.d_moe_neg_logits);
+    let _ = b.free_device(ctx.d_moe_dx);
+    let _ = b.free_device(ctx.d_moe_x);
+    let _ = b.free_device(ctx.d_moe_route);
+    let _ = b.free_pinned(ctx.pinned_stage);
+
+    eprintln!("========================================================================");
+    eprintln!(
+        "  Qwen4 Dream COMPLETE in {:.2}s | extra VRAM +{:.1} MiB | tau={:.3} | live_gain={:+.5} | live_KL={:.6} (flip={:.2}%)",
+        t_total.elapsed().as_secs_f64(),
+        dream_extra_mib,
+        best_tau,
+        live_audit_gain,
+        live_audit_kl_full,
+        live_audit_flip * 100.0
+    );
+    eprintln!(
+        "  Overlay saved ({} targets, {:.2} MiB): {}",
+        export_adapters.len(),
+        n_bytes as f64 / 1048576.0,
+        args.out_overlay.display()
+    );
+    eprintln!("  Summary saved: {}", summary_path.display());
+    eprintln!("========================================================================");
+    Ok(())
+}
