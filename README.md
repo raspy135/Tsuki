@@ -1,8 +1,10 @@
 # Tsuki (月)
 
-![SmallTide × Tsuki — Serves by day. Learns by night.](docs/banner.png)
+<p align="center">
+  <img src="docs/banner.png" alt="SmallTide × Tsuki — Serves by day. Learns by night." width="720" />
+</p>
 
-**Serves by day. Learns by night.**
+<p align="center"><strong>Serves by day. Learns by night.</strong></p>
 
 **Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+0.24 GB` extra VRAM ($O(1)$ in tokens & context length)**, **zero Python/PyTorch**, and **0% serving slowdown**.
 
