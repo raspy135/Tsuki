@@ -1,4 +1,13 @@
+
+
+# I found big memory problem in this product and I'm working on it.
+
+
+
+
+
 # Tsuki (月)
+
 
 <p align="center">
   <img src="docs/banner.png" alt="SmallTide × Tsuki — Serves by day. Learns by night." width="720" />
