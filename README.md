@@ -96,6 +96,34 @@ Measured apples-to-apples on **Inkling-2-Mini 30B (All 48 Logical Layers)** usin
 
 ---
 
+## Try It in 1 Command (1-Night A/B Starter Kit, ~15 min)
+
+Want to reproduce an end-to-end **Before vs. After (1-Night A/B)** continual RL test yourself — with **zero external dataset downloads and zero Python**?
+
+Tsuki ships with bundled verifiable coding & tool-calling suites (`tasks/scale100_train.jsonl`, `tasks/scale100_test.jsonl`, `tasks/specialist_train.jsonl`, `tasks/seed_coding_tool.jsonl`) and a turnkey 1-night A/B script (`examples/try_1night/`):
+
+```bash
+# Linux / NVIDIA DGX Spark (quick 15-min A/B demo: 16 train / 16 unseen test, G=4):
+chmod +x examples/try_1night/run_1night_ab.sh
+./examples/try_1night/run_1night_ab.sh --model-dir ../smalltide/models/Qwen4-35B-A3B-NVFP4
+
+# Full published scale100 A/B benchmark (95 train / 48 unseen test):
+./examples/try_1night/run_1night_ab.sh --model-dir ../smalltide/models/Qwen4-35B-A3B-NVFP4 --full
+```
+
+```powershell
+# Windows PowerShell (quick 15-min A/B demo):
+.\examples\try_1night\run_1night_ab.ps1 -ModelDir ..\smalltide\models\Qwen4-35B-A3B-NVFP4
+
+# Full published scale100 A/B benchmark:
+.\examples\try_1night\run_1night_ab.ps1 -ModelDir ..\smalltide\models\Qwen4-35B-A3B-NVFP4 -Full
+```
+
+It automatically runs: **Base Held-Out Eval (A)** → **Night 1 Rollouts (`tsuki collect`)** → **1-Pass Method-B Dream (`tsuki dream`, `+0.24–0.27 GiB` VRAM)** → **1.1 s Hot-Reload** → **After-1-Night Eval (B)** → **Paired Bootstrap 95% CI & Sign Test (`tsuki compare`)**.  
+See **[examples/try_1night/README.md](examples/try_1night/README.md)** for standalone SmallTide + Tsuki build instructions and **[docs/DESIGN.md](docs/DESIGN.md)** for the full architecture & mathematical specification.
+
+---
+
 ## Quick Install for SmallTide Users (Windows & Linux / DGX Spark)
 
 ### Prerequisite — Clone Side-by-Side
@@ -263,6 +291,8 @@ Or copy it to `overlays\current\overlay.safetensors` to use `--overlay auto`.
 ---
 
 ## Architecture Overview
+
+> Full mathematical derivation, layer targets, and hardware profiles: **[docs/DESIGN.md](docs/DESIGN.md)**
 
 1. **Waking-Log Reverse Outcome Linker (`distiller.rs`) & Local AI Self-Distillation (`self_distill.rs`)**:
    - Single-pass reverse-chronological `tool_call_id` linking detects `user_correction`, `tool_recovery`, `tool_failure`, `tool_success`, and `loop_retry_abort` episodes in `< 0.1s`, redacts PII / `#nolearn`, and uses the local model to distill reusable skills (`skills/DISTILLED_SKILLS.md`) and clean hindsight guidance.
