@@ -6,18 +6,18 @@
 
 <p align="center"><strong>Serves by day. Learns by night.</strong></p>
 
-**Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+0.24 GB` extra VRAM ($O(1)$ in tokens & context length)**, **zero Python/PyTorch**, and **0% serving slowdown**.
+**Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+242–274 MiB` extra VRAM ($O(1)$ in dataset token count)**, **zero Python/PyTorch**, and **0% serving slowdown**.
 
-> Runs Qwen4-35B-A3B full 40-layer continual RL on **16–96 GB GPUs** — and on larger GPUs (e.g., RTX PRO 6000 96 GB), dreams right alongside your live serving engine.
+> Benchmarked on **96 GB workstation GPUs (RTX PRO 6000)** and **128 GB unified-memory DGX Spark GB10** — with only `+242–274 MiB` extra dream VRAM, Qwen4-35B-A3B full 40-layer continual RL runs right alongside a live serving engine on 96 GB GPUs (SmallTide's TideLM pager also supports smaller VRAM budgets; 16 GB end-to-end dream benchmarks are not yet measured).
 
 ---
 
 ## Why Tsuki + SmallTide?
 
-| | Typical 35B RL (PyTorch LoRA / GRPO) | **SmallTide × Tsuki (Pure Rust)** |
+| | PyTorch LoRA / GRPO | **SmallTide × Tsuki (Pure Rust)** |
 | :--- | :--- | :--- |
-| **GPU Requirement** | `48–80 GB+` (OOM on 24–32 GB cards) | **`16 GB+`** (same checkpoint via TideLM paging) |
-| **Extra Training VRAM** | `+21–41 GB` (activations + grads + Adam) | **`+0.24 GB` (`+242–256 MiB`, $O(1)$ flat)** |
+| **Verified Hardware** | `48–80 GB+` (`41.61 GiB` peak on 30B; Qwen4-35B BF16 weights alone `~70 GB`) | **96 GB GPU & 128 GB DGX Spark** (`~4.8 GiB` non-paged dense + `+242–274 MiB` dream; TideLM paging supported, 16 GB unbenchmarked) |
+| **Extra Training VRAM** | **`+12.84 GiB`** (`41.61 GiB` peak, measured 30B PyTorch LoRA GRPO w/ grad ckpt) | **`+242–274 MiB`** (Qwen4-35B-A3B, $O(1)$ in tokens; `+610 MiB` on 30B Inkling-2-Mini) |
 | **Compute Scaling** | $O(T^2)$ attention backprop × multi-epoch | **$O(1)$ per-token Method-B VJP · 1-pass closed-form** |
 | **Runtime Stack** | Python + PyTorch + CUDA venv | **Single native Rust binary (zero Python)** |
 | **Serving Overhead** | Runtime LoRA adapter matmul cost | **`0%` (direct BF16/FP8 merge at startup)** |
@@ -80,17 +80,17 @@ Key takeaways:
 
 Measured apples-to-apples on **Inkling-2-Mini 30B (All 48 Logical Layers)** using the **exact same `198,487` tokens (`128` trajectories, `16` variance groups, `rank=16`)** and evaluated on the exact same SmallTide server (`mean@8`):
 
-| Metric | PyTorch LoRA Dr. GRPO (4 epochs, grad ckpt) | **Tsuki Pure-Rust Method-B (1 pass)** | Advantage |
+| Metric | PyTorch LoRA Dr. GRPO (4 epochs, grad ckpt) | **Tsuki Pure-Rust Method-B (1 pass)** | Difference |
 | :--- | :---: | :---: | :---: |
 | **Extra Training VRAM** | `+12.84 GiB` (`41.61 GiB` peak) | **`+0.60 GiB`** (`+610 MiB`, `18.48 GiB` peak\*) | **`21.6×` less extra VRAM** |
 | **Training Wall Time** | `6,758 s` (`112.6 min` · `1,580 s/epoch`) | **`285.3 s`** (`4.8 min`) | **`23.7×` faster** |
 | **Overlay Size** | `17.16 MB` (`126` LoRA targets) | **`6.57 MB`** (`40` LoRA targets) | **`2.6×` smaller** |
-| **In-Distribution (`night1`, 144)** | `56.94% → 63.19%` (`+6.25 pts`) | `56.94% → 61.81%` (`+4.86 pts`) | Matched within `1.4 pts` |
-| **Held-Out Unseen (`test32`, 256)** | `57.81% → 55.47%` (`-2.34 pts`, overfit) | **`57.81% → 58.59%`** (`+0.78 pts`) | **`+3.12 pts` better unseen generalization** |
+| **In-Distribution (`night1`, 144)** | `56.94% → 63.19%` (`+6.25 pts`) | `56.94% → 61.81%` (`+4.86 pts`) | `-1.39 pts` |
+| **Held-Out Unseen (`test32`, 256)** | `57.81% → 55.47%` (`-2.34 pts`) | `57.81% → 58.59%` (`+0.78 pts`) | `+3.12 pts` |
 
-*\*`18.48 GiB` peak reflects 100% VRAM-resident MoE experts when running on a 96 GB GPU (`17.88 GiB` full-resident base + `+0.60 GiB` Tsuki). On 16 GB GPUs, SmallTide's TideLM pager automatically streams cold experts from RAM/NVMe to fit available VRAM — fixed non-paged memory is only `~4.8 GiB` dense + `+0.24 GiB` Tsuki on Qwen4-35B-A3B (`~2.2 GiB` dense + `+0.60 GiB` Tsuki on Inkling-2-Mini).*
+*\*`18.48 GiB` peak reflects 100% VRAM-resident MoE experts when running on a 96 GB GPU (`17.88 GiB` full-resident base + `+610 MiB` Tsuki). SmallTide's TideLM pager can stream cold experts from RAM/NVMe for smaller VRAM budgets (fixed non-paged memory is `~4.8 GiB` dense + `+242–274 MiB` Tsuki on Qwen4-35B-A3B, and `~2.2 GiB` dense + `+610 MiB` Tsuki on Inkling-2-Mini; end-to-end 16 GB dream runs are not yet benchmarked).*
 
-*Note on Qwen4-35B-A3B PyTorch GRPO: BF16 dequantized weights alone require `~70 GB` VRAM before activations/gradients/optimizer states (cannot fit alongside a live server even on a 96 GB GPU, and OOMs 24–48 GB cards), and no official HuggingFace `modeling_qwen4.py` exists yet — highlighting why native SmallTide × Tsuki (`+0.27 GB` extra VRAM, pure Rust) unlocks continual RL on consumer and workstation GPUs.*
+*Note on Qwen4-35B-A3B PyTorch GRPO: BF16 dequantized weights alone require `~70 GB` VRAM before activations/gradients/optimizer states (cannot fit alongside a live server even on a 96 GB GPU, and OOMs 24–48 GB cards), and no official HuggingFace `modeling_qwen4.py` exists yet — highlighting why native SmallTide × Tsuki (`+242–274 MiB` extra VRAM, pure Rust) unlocks continual RL alongside serving on workstation GPUs.*
 
 - **Inkling-2-Mini `scale100_test` (`mean@8`, 384 completions, `487K` train tokens, `+610 MiB` $O(1)$ VRAM)**: Tool **`+8.33 pts`** (`68.2% → 76.6%`, `95% CI [+1.0%, +17.2%]`, statistically significant).
 
@@ -119,7 +119,7 @@ chmod +x examples/try_1night/run_1night_ab.sh
 .\examples\try_1night\run_1night_ab.ps1 -ModelDir ..\smalltide\models\Qwen4-35B-A3B-NVFP4 -Full
 ```
 
-It automatically runs: **Base Held-Out Eval (A)** → **Night 1 Rollouts (`tsuki collect`)** → **1-Pass Method-B Dream (`tsuki dream`, `+0.24–0.27 GiB` VRAM)** → **1.1 s Hot-Reload** → **After-1-Night Eval (B)** → **Paired Bootstrap 95% CI & Sign Test (`tsuki compare`)**.  
+It automatically runs: **Base Held-Out Eval (A)** → **Night 1 Rollouts (`tsuki collect`)** → **1-Pass Method-B Dream (`tsuki dream`, `+242–274 MiB` VRAM)** → **1.1 s Hot-Reload** → **After-1-Night Eval (B)** → **Paired Bootstrap 95% CI & Sign Test (`tsuki compare`)**.  
 See **[examples/try_1night/README.md](examples/try_1night/README.md)** for standalone SmallTide + Tsuki build instructions and **[docs/DESIGN.md](docs/DESIGN.md)** for the full architecture & mathematical specification.
 
 ---
