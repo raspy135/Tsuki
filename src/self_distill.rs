@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use crate::distiller::cut_middle;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -64,6 +65,15 @@ pub struct DistilledSkill {
 
 #[derive(Debug, Deserialize)]
 struct ModelDistillJson {
+    /// One sentence: what the assistant did and what came of it.
+    #[serde(default)]
+    what_happened: String,
+    /// The model's own reading of the turn: `mistake`, `good` or `unclear`. It is a second
+    /// opinion on the label the log scan gave the episode.
+    #[serde(default)]
+    action_was: String,
+    #[serde(default)]
+    cause: String,
     #[serde(default = "default_true")]
     worth_keeping: bool,
     #[serde(default)]
@@ -171,14 +181,87 @@ fn extract_json_object(raw: &str) -> Option<String> {
     None
 }
 
-fn build_episode_summary(ep: &Value) -> String {
-    let kind = ep
-        .get("episode_kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let mut s = format!("EPISODE_KIND: {kind}\n");
+/// Cuts a text at the end of a sentence (or a word) so that a shortened rule still reads as one.
+fn cut_sentence(s: &str, max_chars: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max_chars).collect();
+    let min_keep = max_chars / 2;
+    let sentence_end = head
+        .char_indices()
+        .filter(|(i, c)| matches!(c, '.' | ';' | '。') && *i >= min_keep)
+        .map(|(i, c)| i + c.len_utf8())
+        .last();
+    if let Some(end) = sentence_end {
+        return head[..end].trim_end_matches(';').trim().to_string();
+    }
+    match head.rfind(' ') {
+        Some(sp) if sp >= min_keep => format!("{}…", head[..sp].trim_end_matches(|c: char| c == ',' || c == ':')),
+        _ => format!("{head}…"),
+    }
+}
 
-    // Available tool names
+fn message_text(m: &Value) -> String {
+    match m.get("content") {
+        Some(Value::String(st)) => st.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|p| p.get("text").and_then(|t| t.as_str()).unwrap_or("[image]"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn indent(text: &str) -> String {
+    text.trim().replace('\n', "\n    ")
+}
+
+fn push_tool_calls(s: &mut String, label: &str, m: &Value, max_calls: usize, arg_chars: usize) {
+    if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+        for tc in tcs.iter().take(max_calls) {
+            let f = tc.get("function").unwrap_or(tc);
+            let n = f.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let a = match f.get("arguments") {
+                Some(Value::String(st)) => st.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            s.push_str(&format!("  {label} {n}({})\n", indent(&cut_middle(&a, arg_chars))));
+        }
+        if tcs.len() > max_calls {
+            s.push_str(&format!("  (and {} more calls)\n", tcs.len() - max_calls));
+        }
+    }
+}
+
+/// What the log scan's label means, in words the model can check against the evidence.
+fn label_meaning(kind: &str, triggers: &[&str]) -> &'static str {
+    match kind {
+        "tool_failure" => "a tool call made in THIS_TURN came back with an error",
+        "tool_recovery" => "THIS_TURN answered a tool error, and the calls it made then succeeded",
+        "tool_success" => "the calls made in THIS_TURN succeeded",
+        "user_correction" => "the user's message looked like a correction of the assistant, and THIS_TURN is the assistant's next attempt",
+        _ if triggers.contains(&"abort") => "the client aborted THIS_TURN before it finished",
+        _ if triggers.contains(&"retry") => "THIS_TURN is a second attempt at a request the client sent again",
+        _ => "THIS_TURN ran into a repetition loop or hit the length limit",
+    }
+}
+
+/// The evidence for one episode as the model reads it: the request, the steps since, the turn to
+/// judge, and what happened next. `known` lists the lessons already in the library.
+fn build_episode_summary(ep: &Value, known: &str) -> String {
+    let kind = ep.get("episode_kind").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let triggers: Vec<&str> = ep
+        .get("dream_triggers")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let mut s = String::new();
+
     if let Some(tools) = ep.get("tools").and_then(|v| v.as_array()) {
         let names: Vec<&str> = tools
             .iter()
@@ -188,142 +271,177 @@ fn build_episode_summary(ep: &Value) -> String {
             })
             .collect();
         if !names.is_empty() {
-            s.push_str(&format!("AVAILABLE_TOOLS: {}\n", names.join(", ")));
+            s.push_str(&format!("AVAILABLE_TOOLS: {}\n\n", names.join(", ")));
         }
     }
 
-    // Recent user + assistant/tool turns from trimmed messages (last 4 non-system messages)
-    if let Some(msgs) = ep.get("messages").and_then(|v| v.as_array()) {
-        let recent: Vec<&Value> = msgs
-            .iter()
-            .filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
-            .collect();
-        let start = recent.len().saturating_sub(4);
-        s.push_str("\nCONTEXT_BEFORE_ACTION:\n");
-        for m in &recent[start..] {
-            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("?");
-            let content = m
-                .get("content")
-                .map(|v| match v {
-                    Value::String(st) => st.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            if !content.trim().is_empty() {
-                s.push_str(&format!("  [{role}]: {}\n", take_chars(content.trim(), 450)));
-            }
-            if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
-                for tc in tcs.iter().take(2) {
-                    let f = tc.get("function").unwrap_or(tc);
-                    let n = f.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                    let a = f.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
-                    s.push_str(&format!(
-                        "  [{role} tool_call]: {n}({})\n",
-                        take_chars(a, 240)
-                    ));
-                }
-            }
+    let msgs: Vec<&Value> = ep
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system")).collect())
+        .unwrap_or_default();
+    let role_of = |m: &Value| m.get("role").and_then(|v| v.as_str()).unwrap_or("?").to_string();
+    let request_idx = msgs.iter().rposition(|m| role_of(m) == "user");
+
+    s.push_str("USER_REQUEST:\n");
+    match request_idx {
+        Some(i) => s.push_str(&format!("  {}\n", indent(&cut_middle(message_text(msgs[i]).trim(), 700)))),
+        None => s.push_str("  (not in the recorded context)\n"),
+    }
+
+    let after: &[&Value] = match request_idx {
+        Some(i) => &msgs[i + 1..],
+        None => &msgs[..],
+    };
+    s.push_str("\nSTEPS_SINCE_THE_REQUEST (before THIS_TURN):\n");
+    if after.is_empty() {
+        s.push_str("  (none: THIS_TURN is the first step)\n");
+    }
+    let skip = after.len().saturating_sub(8);
+    if skip > 0 {
+        s.push_str(&format!("  ({skip} earlier steps not shown)\n"));
+    }
+    for m in &after[skip..] {
+        let role = role_of(m);
+        let text = message_text(m);
+        if role == "tool" {
+            s.push_str(&format!("  [tool result] {}\n", indent(&cut_middle(text.trim(), 350))));
+            continue;
         }
+        if !text.trim().is_empty() {
+            s.push_str(&format!("  [{role} said] {}\n", indent(&cut_middle(text.trim(), 300))));
+        }
+        push_tool_calls(&mut s, "[assistant called]", m, 2, 300);
     }
 
     if let Some(prior_err) = ep.get("prior_error_snippet").and_then(|v| v.as_str()) {
         if !prior_err.trim().is_empty() {
             s.push_str(&format!(
-                "\nPRIOR_ERROR_SEEN_IN_PROMPT:\n  {}\n",
-                take_chars(prior_err.trim(), 450)
+                "\nTOOL_ERROR_THE_ASSISTANT_WAS_ANSWERING:\n  {}\n",
+                indent(&cut_middle(prior_err.trim(), 450))
             ));
         }
     }
     if let Some(pm) = ep.get("prior_assistant_mistake").and_then(|v| v.as_str()) {
         if !pm.trim().is_empty() {
             s.push_str(&format!(
-                "\nPRIOR_MODEL_MISTAKE_BEFORE_USER_CORRECTION:\n  {}\n",
-                take_chars(pm.trim(), 450)
+                "\nWHAT_THE_ASSISTANT_DID_BEFORE_THE_USER_OBJECTED:\n  {}\n",
+                indent(&cut_middle(pm.trim(), 450))
             ));
         }
     }
     if let Some(uc) = ep.get("user_correction_text").and_then(|v| v.as_str()) {
         if !uc.trim().is_empty() {
-            s.push_str(&format!(
-                "\nUSER_CORRECTION:\n  {}\n",
-                take_chars(uc.trim(), 450)
-            ));
+            s.push_str(&format!("\nWHAT_THE_USER_THEN_SAID:\n  {}\n", indent(&cut_middle(uc.trim(), 450))));
         }
     }
 
-    // Model's actual action in this turn
-    if let Some(resp) = ep.get("observed_response").and_then(|v| v.as_object()) {
-        s.push_str("\nMODEL_ACTION_TAKEN:\n");
-        if let Some(tcs) = resp.get("tool_calls").and_then(|v| v.as_array()) {
-            for tc in tcs.iter().take(3) {
-                let f = tc.get("function").unwrap_or(tc);
-                let n = f.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                let a = f
-                    .get("arguments")
-                    .map(|v| match v {
-                        Value::String(st) => st.clone(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                s.push_str(&format!("  tool_call: {n}({})\n", take_chars(&a, 380)));
-            }
-        }
+    s.push_str("\nTHIS_TURN (the assistant's action you are judging):\n");
+    if let Some(resp) = ep.get("observed_response") {
+        push_tool_calls(&mut s, "called", resp, 4, 600);
         if let Some(c) = resp.get("content").and_then(|v| v.as_str()) {
             if !c.trim().is_empty() {
-                s.push_str(&format!("  text: {}\n", take_chars(c.trim(), 380)));
+                s.push_str(&format!("  said: {}\n", indent(&cut_middle(c.trim(), 400))));
             }
         }
     }
 
-    // Actual execution outcomes from the following turn
-    if let Some(outs) = ep.get("observed_tool_outcomes").and_then(|v| v.as_array()) {
-        if !outs.is_empty() {
-            s.push_str("\nACTUAL_EXECUTION_OUTCOME:\n");
-            for o in outs.iter().take(3) {
+    s.push_str("\nWHAT_HAPPENED_NEXT (the results of THIS_TURN's calls):\n");
+    let outs = ep.get("observed_tool_outcomes").and_then(|v| v.as_array());
+    match outs {
+        Some(outs) if !outs.is_empty() => {
+            for o in outs.iter().take(4) {
                 let n = o.get("tool_name").and_then(|v| v.as_str()).unwrap_or("?");
-                let err = o.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                let status = match o.get("verdict").and_then(|v| v.as_str()) {
+                    Some("error") => "ERROR",
+                    Some("ok") => "OK",
+                    Some(_) => "UNCLEAR",
+                    None if o.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false) => "ERROR",
+                    None => "OK",
+                };
                 let snip = o.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-                let status = if err { "ERROR" } else { "OK" };
-                s.push_str(&format!(
-                    "  [{status}] {n}: {}\n",
-                    take_chars(snip.trim(), 450)
-                ));
+                s.push_str(&format!("  [{status}] {n}: {}\n", indent(&cut_middle(snip.trim(), 450))));
             }
         }
+        _ => s.push_str("  (not recorded)\n"),
     }
 
+    s.push_str(&format!(
+        "\nLABEL_FROM_THE_LOG_SCAN (may be wrong): {kind} = {}\n",
+        label_meaning(kind, &triggers)
+    ));
+    if !known.trim().is_empty() {
+        s.push_str(&format!("\nKNOWN_LESSONS (reuse the exact skill_name if yours is the same lesson):\n{known}"));
+    }
     s
 }
+
+/// The instructions for turning one episode into a lesson.
+const DISTILL_SYSTEM_PROMPT: &str = r#"You review one turn of an AI assistant's real work and decide what it should do next time. Your lesson will be shown to the assistant when the same situation comes up, and trained into it overnight. A wrong or vague lesson does harm, and a missing lesson costs little, so write one only when the evidence supports it.
+
+You are given the user's request, the steps since the request, THIS_TURN (the action to judge), and what happened next. An automatic scan has labelled the episode. The label is a guess from the tool results and can be wrong.
+
+Work in this order.
+
+1. What happened. Decide whether the assistant's action in THIS_TURN was a mistake, was good, or cannot be told from the evidence.
+   - Judge from WHAT_HAPPENED_NEXT and from what the user said, not from the label.
+   - A result that only contains words like "error" or "failed" inside data it returned (a file that was read, a page, a list of emails) is not a failure.
+   - An action that was reasonable and failed for an outside reason (a site that is down, a page that no longer exists) is not the assistant's mistake.
+   - A second attempt that repeats a call that just failed, unchanged, is a mistake.
+
+2. Cause. Name the specific thing that made it fail or made it work: the parameter, the path, the tool chosen, the step left out, the guess made where a check was possible. If you cannot name it, the action is "unclear".
+
+3. Lesson. Write one only if an assistant that had read it beforehand would have acted differently: avoided the mistake, or got right at the first try what here took a second try.
+
+A good lesson
+- is triggered before the mistake where that is possible: by what the assistant is about to do (which tool, with what kind of input) or by the kind of request, so that it gets it right at the first try. When there is an error text, add it as a second way to recognise the situation;
+- gives the exact recipe the evidence shows working: the tool, the parameter names and their shape, the command as it has to be written. When the evidence shows how the result was confirmed, include that check;
+- carries the cause, so that it applies wherever that cause applies and no further;
+- holds for this tool or this environment in general, beyond this one conversation;
+- contains nothing the evidence does not show: no extra steps, no guessed limits, names or paths;
+- is as long as its specifics need and no longer: skill_rule in one to three sentences, avoid in one.
+
+Set worth_keeping to false instead of writing a lesson that
+- is common sense for any assistant ("verify before answering", "handle errors", "be careful with paths");
+- is true only for this one file, id, date or person;
+- forbids something that is often the right thing to do, because it went wrong once;
+- you cannot support from the evidence shown;
+- or when the action was "unclear".
+
+Example of the difference, for an edit that failed because the text to replace was not found:
+  weak:   "Be careful to use the correct text when editing files."
+  useful: when_to_use "When about to call edit_file on a file that was read earlier in the conversation or changed since, and whenever edit_file answers that old_string was not found." skill_rule "Read the part of the file to change again and copy the current text exactly, including indentation, into old_string; afterwards check that the result reports one replacement." avoid "Writing old_string from memory, or retrying the edit with the same old_string."
+
+Names. If KNOWN_LESSONS already holds this lesson, use its exact skill_name, so the evidence for it adds up. Use a new skill_name only for a lesson that is not there. A new name starts with the tool and says the action: run_python_add_module_path.
+
+Privacy. No personal names, email addresses, account details, schedules, secrets or user folder names. Write <path>, <id> or <domain> for specifics that are not part of the lesson. A fact about the environment that is the lesson itself (a module directory, a parameter name, a command that works) stays as it is.
+
+Write in English. Output only one JSON object with exactly these keys, in this order:
+{
+  "what_happened": "one sentence: what the assistant did in THIS_TURN and what came of it",
+  "action_was": "mistake" or "good" or "unclear",
+  "cause": "one sentence, or an empty string when unclear",
+  "worth_keeping": true or false,
+  "skill_name": "snake_case",
+  "title": "a short title",
+  "category": "user_correction" or "tool_recovery" or "tool_failure" or "tool_success",
+  "when_to_use": "the trigger, one sentence starting with When",
+  "skill_rule": "what to do",
+  "avoid": "the specific mistake seen here, or an empty string",
+  "hindsight_note": "one sentence that gives the trigger and the action together"
+}
+When worth_keeping is false, leave the keys after it as empty strings."#;
 
 fn call_model_distill(
     cfg: &SelfDistillConfig,
     ep: &Value,
+    known: &str,
 ) -> Result<ModelDistillJson, String> {
-    let summary = build_episode_summary(ep);
-    let system_prompt = "\
-You are a self-distillation analyst preparing reusable procedural agent skills and concise domain teacher rules \
-from real waking logs BEFORE overnight dreaming (weight update).
-Analyze the episode (user_correction, tool_recovery, tool_failure, tool_success, or loop_retry_abort) and output ONLY a single valid JSON object with these exact keys:
-{
-  \"worth_keeping\": true or false (MUST be false if trivial, empty, or purely private/personal facts with no reusable procedural lesson),
-  \"skill_name\": \"short_snake_case_identifier (e.g. run_python_check_encoding, edit_file_exact_match)\",
-  \"title\": \"Short human-readable skill title\",
-  \"category\": \"user_correction\" or \"tool_recovery\" or \"tool_failure\" or \"tool_success\",
-  \"when_to_use\": \"1 concise sentence describing when this procedural skill applies\",
-  \"skill_rule\": \"Concrete actionable procedural rule: exact tool choice, parameter pattern, or verification step that works cleanly on the first try\",
-  \"avoid\": \"Concrete mistake/anti-pattern to avoid (empty string if pure clean success)\",
-  \"hindsight_note\": \"1-2 concise sentences of generalizable domain guidance for this exact situation (no meta-talk like 'previous attempt')\"
-}
-PRIVACY & SEPARATION RULE (STRICT):
-- NEVER include personal names, email addresses, account/contact details, private schedules, project-specific secrets, or local user paths.
-- Abstract any specific paths/IDs/domains into placeholders like <path>, <id>, <domain>.
-- Distill ONLY generalizable procedural/tool-use skills (personal preferences/facts belong in external memory, NOT in skills or model weights).
-Output ONLY JSON.";
-
+    let summary = build_episode_summary(ep, known);
     let body = json!({
         "model": cfg.model,
         "messages": [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": DISTILL_SYSTEM_PROMPT},
             {"role": "user", "content": summary}
         ],
         "temperature": 0.2,
@@ -358,6 +476,38 @@ Output ONLY JSON.";
     let parsed: ModelDistillJson =
         serde_json::from_str(&json_str).map_err(|e| format!("invalid distill JSON: {e} | raw={}", take_chars(&json_str, 200)))?;
     Ok(parsed)
+}
+
+/// True when the model's reading of the turn (`mistake`, `good`, `unclear`) contradicts the label
+/// the log scan gave the episode. A reply without a reading contradicts nothing.
+fn label_disagrees(episode_kind: &str, action_was: &str) -> bool {
+    let labelled_failed = matches!(episode_kind, "tool_failure" | "loop_retry_abort");
+    match action_was {
+        "good" => labelled_failed,
+        // A tool failure is trained as something to move away from, so it needs a clear mistake.
+        "unclear" => episode_kind == "tool_failure",
+        "mistake" => !labelled_failed,
+        _ => false,
+    }
+}
+
+/// How much verified evidence a lesson has: a user's correction and a fix that worked count for
+/// more than a plain success, and a failure alone shows what went wrong, not what works.
+fn skill_evidence(sk: &DistilledSkill) -> usize {
+    let corrected = if sk.category == "user_correction" { 3 } else { 0 };
+    corrected + sk.recovery_count * 2 + sk.success_count
+}
+
+/// The lessons already in the library, one line each, for the model to reuse names from.
+fn known_lessons_text(skills: &BTreeMap<String, DistilledSkill>) -> String {
+    let mut items: Vec<&DistilledSkill> = skills.values().collect();
+    items.sort_by(|a, b| skill_evidence(b).cmp(&skill_evidence(a)).then_with(|| a.skill_name.cmp(&b.skill_name)));
+    let mut out = String::new();
+    for sk in items.into_iter().take(30) {
+        let what = if sk.when_to_use.trim().is_empty() { &sk.skill_rule } else { &sk.when_to_use };
+        out.push_str(&format!("- {}: {}\n", sk.skill_name, cut_sentence(what, 140)));
+    }
+    out
 }
 
 fn load_existing_skills(path: &Path) -> BTreeMap<String, DistilledSkill> {
@@ -493,6 +643,9 @@ pub struct SelfDistillStats {
     pub parse_errors: usize,
     pub total_skills: usize,
     pub new_skills: usize,
+    /// Episodes the model read differently from their label (a "failure" that was no mistake, a
+    /// "success" that was one). They are left out of the night's training.
+    pub mislabelled: usize,
 }
 
 /// Runs the local model over extracted waking episodes to distill:
@@ -513,6 +666,11 @@ pub fn run_self_distill(
         n, cfg.base_url, cfg.model, cfg.concurrency
     );
 
+    let jsonl_path = cfg.skills_dir.join("distilled_skills.jsonl");
+    let mut skill_map = load_existing_skills(&jsonl_path);
+    let skills_before = skill_map.len();
+    let known = Arc::new(known_lessons_text(&skill_map));
+
     let results: Arc<Mutex<Vec<Option<Result<ModelDistillJson, String>>>>> =
         Arc::new(Mutex::new((0..n).map(|_| None).collect()));
     let next_idx = Arc::new(Mutex::new(0usize));
@@ -526,6 +684,7 @@ pub fn run_self_distill(
         let cfg_c = Arc::clone(&cfg_arc);
         let res_c = Arc::clone(&results);
         let idx_c = Arc::clone(&next_idx);
+        let known_c = Arc::clone(&known);
         handles.push(thread::spawn(move || loop {
             let idx = {
                 let mut g = idx_c.lock().unwrap();
@@ -536,7 +695,7 @@ pub fn run_self_distill(
                 *g += 1;
                 cur
             };
-            let r = call_model_distill(&cfg_c, &ep_c[idx]);
+            let r = call_model_distill(&cfg_c, &ep_c[idx], &known_c);
             let mut rg = res_c.lock().unwrap();
             rg[idx] = Some(r);
         }));
@@ -547,10 +706,6 @@ pub fn run_self_distill(
 
     let episodes = Arc::try_unwrap(ep_arc).unwrap_or_else(|a| (*a).clone());
     let results = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
-
-    let jsonl_path = cfg.skills_dir.join("distilled_skills.jsonl");
-    let mut skill_map = load_existing_skills(&jsonl_path);
-    let skills_before = skill_map.len();
 
     let mut stats = SelfDistillStats {
         attempted: n,
@@ -582,6 +737,29 @@ pub fn run_self_distill(
         match res_opt {
             Some(Ok(dj)) => {
                 stats.succeeded += 1;
+                // The model's reading of the turn is a second opinion on the label. Where the two
+                // disagree the episode is left out: training a "failure" that was no mistake
+                // pushes the model away from a correct action.
+                let action = dj.action_was.trim().to_ascii_lowercase();
+                if label_disagrees(&ep_kind, &action) {
+                    stats.mislabelled += 1;
+                    println!(
+                        "[tsuki-self-distill] left out {ep_id}: labelled {ep_kind}, but the action was {action} ({})",
+                        take_chars(dj.what_happened.trim(), 160)
+                    );
+                    continue;
+                }
+                if let Some(obj) = ep.as_object_mut() {
+                    obj.insert(
+                        "distill_review".into(),
+                        json!({
+                            "what_happened": dj.what_happened.trim(),
+                            "action_was": action,
+                            "cause": dj.cause.trim(),
+                            "worth_keeping": dj.worth_keeping,
+                        }),
+                    );
+                }
                 if !dj.worth_keeping && cfg.drop_low_value {
                     stats.dropped += 1;
                     continue;
@@ -650,11 +828,16 @@ pub fn run_self_distill(
                 if !entry.source_episodes.contains(&ep_id) {
                     entry.source_episodes.push(ep_id);
                 }
-                if !dj.avoid.trim().is_empty() && entry.avoid.is_empty() {
+                // A lesson that is seen again keeps its wording (the longer text is not the
+                // better one); only fields that were empty are filled in.
+                if entry.avoid.is_empty() && !dj.avoid.trim().is_empty() {
                     entry.avoid = dj.avoid.trim().to_string();
                 }
-                if dj.skill_rule.trim().len() > entry.skill_rule.len() {
+                if entry.skill_rule.is_empty() {
                     entry.skill_rule = dj.skill_rule.trim().to_string();
+                }
+                if entry.when_to_use.is_empty() {
+                    entry.when_to_use = dj.when_to_use.trim().to_string();
                 }
 
                 stats.kept += 1;
@@ -679,12 +862,13 @@ pub fn run_self_distill(
     stats.new_skills = skill_map.len().saturating_sub(skills_before);
 
     println!(
-        "[tsuki-self-distill] Done in {:.2}s | ok={}/{} | kept={} dropped={} err={} | skills={} (+{} new)",
+        "[tsuki-self-distill] Done in {:.2}s | ok={}/{} | kept={} dropped={} mislabelled={} err={} | skills={} (+{} new)",
         t0.elapsed().as_secs_f64(),
         stats.succeeded,
         stats.attempted,
         stats.kept,
         stats.dropped,
+        stats.mislabelled,
         stats.parse_errors,
         stats.total_skills,
         stats.new_skills
@@ -701,7 +885,7 @@ pub fn run_self_distill(
     Ok((enriched, stats))
 }
 
-/// Writes a compact (`<= 2200` chars) Quick Dream prompt sheet (`skills/QUICK_DREAM_PROMPT.md`)
+/// Writes a compact (`<= 3000` chars) Quick Dream prompt sheet (`skills/QUICK_DREAM_PROMPT.md`)
 /// that an agent or waking proxy can inject immediately while Deep Dream bakes the skills into weights.
 pub fn write_quick_dream_prompt(
     skills_dir: &Path,
@@ -710,32 +894,38 @@ pub fn write_quick_dream_prompt(
     fs::create_dir_all(skills_dir)?;
     let qd_path = skills_dir.join("QUICK_DREAM_PROMPT.md");
     let mut items: Vec<&DistilledSkill> = skills.values().collect();
-    // Rank by evidence count (user_correction & recoveries prioritized, then successes, then failures)
+    // Lessons with verified evidence first (a correction, a fix that worked, a success); a lesson
+    // known only from failures comes last.
     items.sort_by(|a, b| {
-        let ca = if a.category == "user_correction" { 3 } else { 0 };
-        let cb = if b.category == "user_correction" { 3 } else { 0 };
-        let sa = ca + a.recovery_count * 2 + a.success_count + a.failure_count;
-        let sb = cb + b.recovery_count * 2 + b.success_count + b.failure_count;
-        sb.cmp(&sa).then_with(|| a.skill_name.cmp(&b.skill_name))
+        skill_evidence(b)
+            .cmp(&skill_evidence(a))
+            .then_with(|| b.failure_count.cmp(&a.failure_count))
+            .then_with(|| a.skill_name.cmp(&b.skill_name))
     });
 
     let mut out = String::from("## Learned Local Environment Skills (Tsuki Quick Dream)\n");
-    const MAX_CHARS: usize = 2200;
+    const MAX_CHARS: usize = 3000;
     for sk in items {
-        let tools_tag = if sk.tools.is_empty() {
+        let rule = cut_sentence(&sk.skill_rule, 240);
+        if rule.is_empty() {
+            continue;
+        }
+        // Each line says when it applies, then what to do: a rule without its trigger gets
+        // applied where it does not belong.
+        let when = cut_sentence(&sk.when_to_use, 140);
+        let when_part = if when.is_empty() {
             String::new()
         } else {
-            format!("[{}] ", sk.tools.join(","))
+            format!("{} ", when.trim_end_matches('.').to_string() + ":")
         };
-        let rule = take_chars(sk.skill_rule.trim(), 180);
         let avoid_part = if sk.avoid.trim().is_empty() {
             String::new()
         } else {
-            format!(" Avoid: {}", take_chars(sk.avoid.trim(), 100))
+            format!(" Avoid: {}", cut_sentence(&sk.avoid, 120))
         };
-        let line = format!("- {tools_tag}**{}**: {rule}{avoid_part}\n", sk.skill_name);
+        let line = format!("- {when_part}{rule}{avoid_part}\n");
         if out.chars().count() + line.chars().count() > MAX_CHARS {
-            break;
+            continue;
         }
         out.push_str(&line);
     }
@@ -798,21 +988,33 @@ pub fn run_consolidate_skills(
             sk.success_count,
             sk.recovery_count,
             sk.failure_count,
-            take_chars(&sk.when_to_use, 140),
-            take_chars(&sk.skill_rule, 200),
-            take_chars(&sk.avoid, 140),
+            cut_sentence(&sk.when_to_use, 240),
+            cut_sentence(&sk.skill_rule, 420),
+            cut_sentence(&sk.avoid, 240),
         ));
     }
 
     let sys = format!(
-        "You are consolidating a local agent's distilled procedural skill library. Merge near-duplicate skills \
-         (e.g. multiple skills about the same tool/pattern) into crisp canonical skills, strip ANY personal info \
-         (names, emails, private facts, local user paths), keep at most {max_skills} highest-value non-overlapping \
-         procedural skills, and output ONLY a single valid JSON object:\n\
-         {{\"skills\": [{{\"skill_name\": \"snake_case\", \"title\": \"Short Title\", \
-         \"category\": \"user_correction|tool_recovery|tool_success|tool_failure\", \"merged_from\": [\"old_slug_1\", \"old_slug_2\"], \
-         \"when_to_use\": \"...\", \"skill_rule\": \"...\", \"avoid\": \"...\"}}]}}\n\
-         Every `merged_from` MUST list exact original slugs from the input. Output ONLY JSON."
+        r#"You tidy the lesson library of an AI assistant. Each lesson was written from one real episode of the assistant's work. The counts show its evidence: ok = times the action worked, rec = times it fixed an earlier error or a user's correction, fail = times the mistake it warns about was seen.
+
+Produce at most {max_skills} lessons.
+
+Merging
+- Merge two lessons only when they have the same trigger and ask for the same action. Lessons about the same tool with different triggers stay separate.
+- A merged lesson keeps the specifics that make it usable: tool names, parameter names, the text of the error, the command that works. Do not blur them into general advice.
+- Write nothing that is not in the lessons you merge.
+
+Choosing what stays
+- Prefer lessons with rec or ok evidence. A lesson known only from failures says what went wrong, not what works.
+- When two lessons disagree, keep the one whose action is shown to work, and drop a lesson that forbids what another lesson shows working.
+- Drop lessons that are common sense for any assistant, and lessons true only for one file, id, date or person.
+- Remove personal names, email addresses, private facts and user folder names.
+
+Each lesson: when_to_use is one sentence starting with When and names a trigger the assistant can see; skill_rule is one or two sentences with one concrete action; avoid is one sentence or an empty string.
+
+Output only one JSON object:
+{{"skills": [{{"skill_name": "snake_case", "title": "short title", "category": "user_correction|tool_recovery|tool_success|tool_failure", "merged_from": ["old_slug_1", "old_slug_2"], "when_to_use": "...", "skill_rule": "...", "avoid": "..."}}]}}
+Every merged_from lists the exact slugs from the input that the lesson came from, at least one."#
     );
 
     let body = json!({
@@ -997,4 +1199,96 @@ pub fn print_skills_status(skills_dir: &Path) -> Result<(), Box<dyn std::error::
         println!("\nQuick Dream sheet: {}", qd_path.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skill(name: &str, cat: &str, ok: usize, rec: usize, fail: usize) -> DistilledSkill {
+        DistilledSkill {
+            skill_name: name.into(),
+            title: name.into(),
+            category: cat.into(),
+            tools: vec!["edit_file".into()],
+            when_to_use: format!("When {name} applies."),
+            skill_rule: format!("Do the {name} thing."),
+            avoid: String::new(),
+            hindsight_note: String::new(),
+            success_count: ok,
+            recovery_count: rec,
+            failure_count: fail,
+            source_episodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_shortened_rule_ends_at_a_sentence_or_a_word() {
+        assert_eq!(cut_sentence("Short rule.", 80), "Short rule.");
+        let long = "Read the file again and copy the current text exactly. Then retry the edit with that text and nothing else changed at all.";
+        assert_eq!(cut_sentence(long, 70), "Read the file again and copy the current text exactly.");
+        let no_stop = "one two three four five six seven eight nine ten eleven twelve thirteen";
+        let cut = cut_sentence(no_stop, 30);
+        assert!(cut.ends_with('…') && !cut.contains("...[truncated]"));
+        assert!(no_stop.starts_with(cut.trim_end_matches('…')));
+        assert!(cut_sentence("日本語の規則です。これは二つ目の文です。これは三つ目の文です。", 12).ends_with('。'));
+    }
+
+    #[test]
+    fn the_evidence_shows_the_request_the_action_and_the_outcome() {
+        let ep = json!({
+            "episode_kind": "tool_failure",
+            "dream_triggers": ["tool_call_failed"],
+            "tools": [{"type": "function", "function": {"name": "edit_file"}}],
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Rename the function to spawn_boss."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{\"path\":\"game.js\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "function spawnBoss() {}"}
+            ],
+            "observed_response": {"content": "", "tool_calls": [{"id": "c2", "function": {"name": "edit_file", "arguments": "{\"old_text\":\"\",\"new_text\":\"x\"}"}}]},
+            "observed_tool_outcomes": [{"tool_name": "edit_file", "is_error": true, "verdict": "error", "snippet": "old_text is empty"}]
+        });
+        let s = build_episode_summary(&ep, "- edit_file_copy_exact_text: When edit_file says the text was not found.\n");
+        let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("missing {needle:?} in:\n{s}"));
+        assert!(pos("USER_REQUEST:") < pos("Rename the function to spawn_boss."));
+        assert!(pos("[assistant called] read_file") < pos("[tool result] function spawnBoss"));
+        assert!(pos("THIS_TURN") < pos("called edit_file"));
+        assert!(pos("WHAT_HAPPENED_NEXT") < pos("[ERROR] edit_file: old_text is empty"));
+        assert!(s.contains("tool_failure = a tool call made in THIS_TURN came back with an error"));
+        assert!(s.contains("KNOWN_LESSONS") && s.contains("edit_file_copy_exact_text"));
+        assert!(!s.contains("sys"), "the system prompt is not part of the evidence");
+    }
+
+    #[test]
+    fn the_models_reading_can_overrule_the_label() {
+        assert!(label_disagrees("tool_failure", "good"));
+        assert!(label_disagrees("tool_failure", "unclear"));
+        assert!(!label_disagrees("tool_failure", "mistake"));
+        assert!(label_disagrees("loop_retry_abort", "good"));
+        assert!(!label_disagrees("loop_retry_abort", "unclear"));
+        assert!(label_disagrees("tool_success", "mistake"));
+        assert!(label_disagrees("tool_recovery", "mistake"));
+        assert!(!label_disagrees("tool_recovery", "good"));
+        assert!(!label_disagrees("tool_success", "unclear"));
+        // An older model reply without the field changes nothing.
+        assert!(!label_disagrees("tool_failure", ""));
+    }
+
+    #[test]
+    fn the_lesson_sheet_gives_the_trigger_and_puts_verified_lessons_first() {
+        let dir = std::env::temp_dir().join(format!("tsuki_sheet_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut skills = BTreeMap::new();
+        for sk in [skill("a_failure_only", "tool_failure", 0, 0, 5), skill("b_recovered", "tool_recovery", 0, 1, 0), skill("c_corrected", "user_correction", 0, 1, 0)] {
+            skills.insert(sk.skill_name.clone(), sk);
+        }
+        let path = write_quick_dream_prompt(&dir, &skills).unwrap();
+        let sheet = fs::read_to_string(path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let lines: Vec<&str> = sheet.lines().skip(1).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "- When c_corrected applies: Do the c_corrected thing.");
+        assert!(lines[1].contains("b_recovered") && lines[2].contains("a_failure_only"));
+    }
 }

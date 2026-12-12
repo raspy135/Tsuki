@@ -65,7 +65,7 @@ impl Default for DistillArgs {
 #[derive(Debug, Clone)]
 struct ToolOutcome {
     tool_name: String,
-    is_error: bool,
+    verdict: ToolVerdict,
     snippet: String,
 }
 
@@ -352,32 +352,137 @@ fn redact_value_strings(v: &mut Value) {
     }
 }
 
-fn msg_chars(m: &Value) -> usize {
-    match m.get("content") {
-        Some(Value::String(s)) => s.chars().count(),
-        Some(v) => v.to_string().chars().count(),
-        None => 0,
-    }
+fn msg_role(m: &Value) -> &str {
+    m.get("role").and_then(|v| v.as_str()).unwrap_or("")
 }
 
-/// Keeps system prompt (capped at 1,800 chars) + most recent turns within `max_chars` (UTF-8 safe).
+/// Size of a message as the model sees it: its text plus the arguments of its tool calls.
+fn msg_chars(m: &Value) -> usize {
+    let content = match m.get("content") {
+        Some(Value::String(s)) => s.chars().count(),
+        Some(Value::Array(_)) => extract_message_text(m).chars().count(),
+        Some(Value::Null) | None => 0,
+        Some(v) => v.to_string().chars().count(),
+    };
+    let calls: usize = m
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .map(|tcs| {
+            tcs.iter()
+                .map(|tc| {
+                    let f = tc.get("function").unwrap_or(tc);
+                    let name = f.get("name").and_then(|v| v.as_str()).map_or(0, |s| s.chars().count());
+                    let args = match f.get("arguments") {
+                        Some(Value::String(s)) => s.chars().count(),
+                        Some(v) => v.to_string().chars().count(),
+                        None => 0,
+                    };
+                    name + args
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    content + calls
+}
+
+/// Keeps the start and the end of a long text and says how much was left out in between.
+/// The start of a tool result says what it is, and the end usually holds the error or the answer.
+pub(crate) fn cut_middle(s: &str, cap: usize) -> String {
+    let total = s.chars().count();
+    if total <= cap {
+        return s.to_string();
+    }
+    let head = (cap * 3) / 5;
+    let tail = cap.saturating_sub(head);
+    format!(
+        "{}\n...[{} characters omitted]...\n{}",
+        take_head_chars(s, head),
+        total - head - tail,
+        take_tail_chars(s, tail)
+    )
+}
+
+/// Content given as parts (text and images) becomes plain text with an `[image]` marker for each
+/// picture. The dream works on text only, and one logged picture is about a megabyte of base64.
+fn text_only(m: &Value) -> Value {
+    let Some(Value::Array(parts)) = m.get("content") else {
+        return m.clone();
+    };
+    let mut text = String::new();
+    for p in parts {
+        let piece = match p.get("text").and_then(|v| v.as_str()) {
+            Some(t) => t,
+            None => "[image]",
+        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(piece);
+    }
+    let mut out = m.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("content".into(), Value::String(text));
+    }
+    out
+}
+
+/// One message as it goes into an episode: text only, shortened to `cap` characters, redacted.
+fn capped_message(m: &Value, cap: usize) -> Value {
+    let mut out = text_only(m);
+    let long_text = match out.get("content") {
+        Some(Value::String(s)) if s.chars().count() > cap => Some(cut_middle(s, cap)),
+        _ => None,
+    };
+    if let Some(text) = long_text {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("content".into(), Value::String(text));
+        }
+    }
+    redact_value_strings(&mut out);
+    out
+}
+
+/// Cuts a conversation down to about `max_chars` characters for the dream, keeping it a
+/// conversation the model could really have seen:
+///
+/// - the system prompt (its first 1,800 characters);
+/// - the user's latest request, always, since without it the turn has no goal;
+/// - whole steps, newest first: an assistant message with tool calls stays together with the
+///   results of those calls, so no result is left without its call;
+/// - a long tool result or message is shortened in the middle instead of pushing everything
+///   before it out.
+///
+/// The newest step and the request are kept even when they alone exceed `max_chars`.
 fn trim_messages(messages: &[Value], max_chars: usize) -> Vec<Value> {
     let total: usize = messages.iter().map(msg_chars).sum();
-    if total <= max_chars {
-        let mut out = messages.to_vec();
+    let no_orphans = {
+        let mut ids: HashSet<&str> = HashSet::new();
+        messages.iter().all(|m| {
+            if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                ids.extend(tcs.iter().filter_map(|tc| tc.get("id").and_then(|v| v.as_str())));
+            }
+            msg_role(m) != "tool"
+                || m.get("tool_call_id").and_then(|v| v.as_str()).map_or(true, |id| ids.contains(id))
+        })
+    };
+    if total <= max_chars && no_orphans {
+        let mut out: Vec<Value> = messages.iter().map(text_only).collect();
         for m in &mut out {
             redact_value_strings(m);
         }
         return out;
     }
 
+    let tool_cap = (max_chars / 4).max(600);
+    let text_cap = (max_chars / 4).max(600);
+    let request_cap = (max_chars / 4).max(800);
+
     let mut out: Vec<Value> = Vec::new();
     let mut budget = max_chars as isize;
     let mut start_idx = 0usize;
-
     if let Some(first) = messages.first() {
-        if first.get("role").and_then(|v| v.as_str()) == Some("system") {
-            let mut sys_m = first.clone();
+        if msg_role(first) == "system" {
+            let mut sys_m = text_only(first);
             if let Some(s) = sys_m.get("content").and_then(|v| v.as_str()) {
                 if s.chars().count() > 1800 {
                     let cut = format!("{}\n...[truncated]", take_head_chars(s, 1800));
@@ -393,41 +498,70 @@ fn trim_messages(messages: &[Value], max_chars: usize) -> Vec<Value> {
         }
     }
 
-    let mut tail: Vec<Value> = Vec::new();
-    for m in messages[start_idx..].iter().rev() {
-        let mc = msg_chars(m) as isize;
-        if !tail.is_empty() && budget - mc < 0 {
-            break;
-        }
-        let mut m_owned = m.clone();
-        let cap = (budget.max(1200)) as usize;
-        if (mc as usize) > cap {
-            if let Some(s) = m_owned.get("content").and_then(|v| v.as_str()) {
-                let cut = format!("...[truncated]\n{}", take_tail_chars(s, cap));
-                if let Some(obj) = m_owned.as_object_mut() {
-                    obj.insert("content".into(), Value::String(cut));
+    // Steps: an assistant message with tool calls plus the results of exactly those calls; any
+    // other message is a step of its own. A result whose call is not in the conversation is dropped.
+    let body = &messages[start_idx..];
+    let mut steps: Vec<Vec<Value>> = Vec::new();
+    let mut open_calls: HashSet<String> = HashSet::new();
+    for m in body {
+        match msg_role(m) {
+            "tool" => {
+                let id = m.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
+                let belongs = !open_calls.is_empty() && (id.is_empty() || open_calls.contains(id));
+                if belongs {
+                    if let Some(step) = steps.last_mut() {
+                        step.push(capped_message(m, tool_cap));
+                    }
                 }
             }
-        }
-        redact_value_strings(&mut m_owned);
-        budget -= msg_chars(&m_owned) as isize;
-        tail.push(m_owned);
-        if budget <= 0 {
-            break;
-        }
-    }
-    tail.reverse();
-
-    // Ensure trimmed conversation doesn't start with an orphaned `tool` message right after `system`.
-    while let Some(first_t) = tail.first() {
-        if first_t.get("role").and_then(|v| v.as_str()) == Some("tool") && tail.len() > 1 {
-            tail.remove(0);
-        } else {
-            break;
+            role => {
+                open_calls.clear();
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    for (n, tc) in tcs.iter().enumerate() {
+                        let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        open_calls.insert(if id.is_empty() { format!("#{n}") } else { id.to_string() });
+                    }
+                }
+                let cap = if role == "user" { request_cap } else { text_cap };
+                steps.push(vec![capped_message(m, cap)]);
+            }
         }
     }
+    if steps.is_empty() {
+        return out;
+    }
 
-    out.extend(tail);
+    let step_chars = |st: &Vec<Value>| -> isize { st.iter().map(msg_chars).sum::<usize>() as isize };
+    let is_user = |st: &Vec<Value>| st.first().map_or(false, |m| msg_role(m) == "user");
+    let last = steps.len() - 1;
+    let request = (0..steps.len()).rev().find(|&i| is_user(&steps[i]));
+
+    let mut keep = vec![false; steps.len()];
+    keep[last] = true;
+    budget -= step_chars(&steps[last]);
+    if let Some(r) = request {
+        if !keep[r] {
+            keep[r] = true;
+            budget -= step_chars(&steps[r]);
+        }
+    }
+    // Then the steps before the newest one, newest first, as far as the budget goes.
+    for i in (0..last).rev() {
+        if keep[i] {
+            continue;
+        }
+        let c = step_chars(&steps[i]);
+        if budget - c < 0 {
+            break;
+        }
+        keep[i] = true;
+        budget -= c;
+    }
+    for (i, st) in steps.into_iter().enumerate() {
+        if keep[i] {
+            out.extend(st);
+        }
+    }
     out
 }
 
@@ -660,54 +794,232 @@ fn last_assistant_tool_names(msgs: &[Value]) -> HashSet<String> {
     out
 }
 
-fn classify_tool_output_error(content: &str) -> bool {
-    let head = take_head_chars(content, 800).to_ascii_lowercase();
-    if head.contains("exit code: 0")
-        || head.contains("exit code 0")
-        || head.contains("\"error\": null")
-        || head.contains("\"error\":null")
-        || head.contains("\"error\": false")
-        || head.contains("\"error\":false")
-        || head.contains("\"ok\": true")
-        || head.contains("\"ok\":true")
-    {
-        return false;
-    }
-    const ERR_MARKERS: &[&str] = &[
-        "error",
-        "failed",
-        "exception",
-        "traceback",
-        "permission denied",
-        "not found",
-        "exit code",
-        "invalid",
-        "denied",
-        "enoent",
-        "syntaxerror",
-        "keyerror",
-        "typeerror",
-        "valueerror",
-        "timed out",
-        "timeout",
-    ];
-    ERR_MARKERS.iter().any(|m| head.contains(m))
+/// What a tool result says about the call that produced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolVerdict {
+    /// The tool reported success, or returned ordinary data.
+    Ok,
+    /// The tool itself reported a failure.
+    Error,
+    /// Error-like words appear in the output, but nothing shows whether they are the tool's own
+    /// report or part of the data it returned (a file that was read, a page that was searched).
+    /// Such a turn is used neither as a success nor as a failure.
+    Unclear,
 }
 
-fn last_tool_error_snippet(msgs: &[Value]) -> Option<String> {
-    for m in msgs.iter().rev().take(6) {
-        if m.get("role").and_then(|v| v.as_str()) == Some("tool") {
-            let text = match m.get("content") {
-                Some(Value::String(s)) => s.clone(),
-                Some(v) => v.to_string(),
-                None => String::new(),
-            };
-            if classify_tool_output_error(&text) {
-                return Some(redact_secrets(take_head_chars(text.trim(), 500)));
+impl ToolVerdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            ToolVerdict::Ok => "ok",
+            ToolVerdict::Error => "error",
+            ToolVerdict::Unclear => "unclear",
+        }
+    }
+}
+
+fn json_is_empty(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+/// Reads the verdict from the fields tools use to report their own status.
+fn classify_json_result(v: &Value, depth: usize) -> Option<ToolVerdict> {
+    let obj = v.as_object()?;
+    let get = |keys: &[&str]| keys.iter().find_map(|k| obj.get(*k));
+
+    if let Some(b) = get(&["isError", "is_error"]).and_then(|x| x.as_bool()) {
+        if b {
+            return Some(ToolVerdict::Error);
+        }
+    }
+    if let Some(b) = get(&["ok", "success", "succeeded"]).and_then(|x| x.as_bool()) {
+        return Some(if b { ToolVerdict::Ok } else { ToolVerdict::Error });
+    }
+    if let Some(e) = get(&["error", "errors", "err", "exception"]) {
+        if !json_is_empty(e) {
+            return Some(ToolVerdict::Error);
+        }
+    }
+    if let Some(code) = get(&["exit_code", "exitCode", "returncode", "return_code", "exit_status"]).and_then(|x| x.as_i64()) {
+        return Some(if code == 0 { ToolVerdict::Ok } else { ToolVerdict::Error });
+    }
+    if let Some(st) = get(&["status", "state", "result"]).and_then(|x| x.as_str()) {
+        match st.trim().to_ascii_lowercase().as_str() {
+            "error" | "failed" | "failure" | "fail" | "timeout" | "timed_out" => return Some(ToolVerdict::Error),
+            "ok" | "success" | "succeeded" | "completed" | "done" => return Some(ToolVerdict::Ok),
+            _ => {}
+        }
+    }
+    if depth >= 2 {
+        return None;
+    }
+    // A client that shortened a long result: {"truncated": true, "preview": "<start of the result>"}.
+    if let Some(prev) = get(&["preview"]).and_then(|x| x.as_str()) {
+        return Some(classify_tool_output_at(prev, depth + 1));
+    }
+    // MCP-style result: {"content": [{"type": "text", "text": "..."}]} (isError was handled above).
+    if let Some(parts) = get(&["content"]).and_then(|x| x.as_array()) {
+        let text: String = parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.trim().is_empty() {
+            return Some(classify_tool_output_at(&text, depth + 1));
+        }
+    }
+    // The output of a command wrapped in one field.
+    for k in ["stderr", "output", "stdout", "text", "message"] {
+        if let Some(text) = obj.get(k).and_then(|x| x.as_str()) {
+            if classify_text_result(text) == ToolVerdict::Error {
+                return Some(ToolVerdict::Error);
             }
         }
     }
     None
+}
+
+/// An integer exit code stated in the text ("exit code: 1", "exited with code 0", "returncode=2").
+fn stated_exit_code(low: &str) -> Option<i64> {
+    for key in ["exit code", "exited with code", "exit status", "returncode", "return code"] {
+        let mut from = 0usize;
+        while let Some(rel) = low[from..].find(key) {
+            let after = &low[from + rel + key.len()..];
+            let digits: String = after
+                .trim_start_matches(|c: char| c == ':' || c == '=' || c == ' ')
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(n) = digits.parse::<i64>() {
+                return Some(n);
+            }
+            from += rel + key.len();
+        }
+    }
+    None
+}
+
+/// True for a line that is an error report in its own right: `Error: ...`, `ValueError: ...`,
+/// `error[E0308]: ...`, `fatal: ...`, `cat: x: No such file or directory`.
+fn is_error_line(line: &str) -> bool {
+    let l = line.trim();
+    let low = l.to_ascii_lowercase();
+    const STARTS: &[&str] = &[
+        "error", "err:", "failed", "failure:", "fatal", "exception", "traceback (most recent call last)",
+        "permission denied", "access denied", "unknown tool", "tool error", "tool execution failed",
+        "command not found", "no such file", "invalid ", "unable to ", "could not ", "cannot ", "timed out",
+        "timeout", "npm err!", "panic", "unhandled", "エラー", "失敗",
+    ];
+    if STARTS.iter().any(|p| low.starts_with(p)) {
+        return true;
+    }
+    const ENDS: &[&str] = &["no such file or directory", "command not found", "permission denied", "is not recognized as an internal or external command"];
+    if ENDS.iter().any(|p| low.trim_end_matches('.').ends_with(p)) {
+        return true;
+    }
+    // `SomethingError: message` / `SomethingException: message`
+    if let Some(colon) = l.find(':') {
+        let name = &l[..colon];
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            && (name.ends_with("Error") || name.ends_with("Exception"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_text_result(text: &str) -> ToolVerdict {
+    let text = text.trim();
+    let head = take_head_chars(text, 800);
+    let tail = take_tail_chars(text, 400);
+    let head_low = head.to_ascii_lowercase();
+    let tail_low = tail.to_ascii_lowercase();
+
+    if let Some(code) = stated_exit_code(&head_low).or_else(|| stated_exit_code(&tail_low)) {
+        return if code == 0 { ToolVerdict::Ok } else { ToolVerdict::Error };
+    }
+    // Text that is the start of a JSON result cut short by the client.
+    if head.starts_with('{') || head.starts_with('[') {
+        let compact: String = head_low.chars().filter(|c| !c.is_whitespace()).collect();
+        let failed = ["\"iserror\":true", "\"is_error\":true", "\"ok\":false", "\"success\":false"]
+            .iter()
+            .any(|p| compact.contains(p))
+            || compact.contains("\"error\":\"") && !compact.contains("\"error\":\"\"")
+            || compact.contains("\"error\":{\"");
+        return if failed { ToolVerdict::Error } else { ToolVerdict::Ok };
+    }
+    // The tool's own report comes first (or, for a command, last): look at the opening lines and
+    // the closing ones, not at words anywhere in the data.
+    let first_lines = head.lines().filter(|l| !l.trim().is_empty()).take(3);
+    let last_lines = tail.lines().rev().filter(|l| !l.trim().is_empty()).take(2);
+    if first_lines.chain(last_lines).any(is_error_line) {
+        return ToolVerdict::Error;
+    }
+    if head_low.contains("traceback (most recent call last)") {
+        return ToolVerdict::Error;
+    }
+    const WEAK: &[&str] = &[
+        "error", "failed", "exception", "not found", "denied", "invalid", "timed out", "timeout", "traceback",
+    ];
+    if WEAK.iter().any(|w| head_low.contains(w)) {
+        return ToolVerdict::Unclear;
+    }
+    ToolVerdict::Ok
+}
+
+fn classify_tool_output_at(content: &str, depth: usize) -> ToolVerdict {
+    let text = content.trim();
+    if text.is_empty() {
+        return ToolVerdict::Unclear;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        match &v {
+            Value::Object(_) => return classify_json_result(&v, depth).unwrap_or(ToolVerdict::Ok),
+            Value::Array(_) => return ToolVerdict::Ok,
+            Value::String(s) => return classify_text_result(s),
+            _ => return ToolVerdict::Ok,
+        }
+    }
+    classify_text_result(text)
+}
+
+/// Decides from a tool result whether the call failed. It reads what the tool itself reports
+/// (an error field, an exit code, an error line at the start or the end) and does not treat a
+/// word such as "error" or "invalid" somewhere in the returned data as a failure.
+fn classify_tool_output(content: &str) -> ToolVerdict {
+    classify_tool_output_at(content, 0)
+}
+
+fn tool_message_text(m: &Value) -> String {
+    match m.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(_)) => extract_message_text(m),
+        Some(v) => v.to_string(),
+        None => String::new(),
+    }
+}
+
+/// The tool results the model is answering in this turn: those after the last assistant message.
+fn trailing_tool_results(msgs: &[Value]) -> Vec<&Value> {
+    let mut out: Vec<&Value> = msgs.iter().rev().take_while(|m| msg_role(m) == "tool").collect();
+    out.reverse();
+    out
+}
+
+/// The error the model is looking at in this turn, if the latest tool results hold one.
+fn last_tool_error_snippet(msgs: &[Value]) -> Option<String> {
+    trailing_tool_results(msgs).into_iter().rev().find_map(|m| {
+        let text = tool_message_text(m);
+        (classify_tool_output(&text) == ToolVerdict::Error)
+            .then(|| redact_secrets(&cut_middle(text.trim(), 500)))
+    })
 }
 
 /// Builds a compact, secret-redacted `observed_response` snapshot for self-distillation & OPSD.
@@ -767,8 +1079,13 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
     const MAX_OUTCOME_INDEX: usize = 16384;
     let mut tool_outcomes: HashMap<String, ToolOutcome> = HashMap::new();
 
+    // With `--self-distill` the model reads every episode and keeps only those with a real lesson
+    // (about half, on real logs), so twice as many are extracted as the night needs.
+    let wanted = args.max_tasks.max(1);
+    let extract_limit = if args.self_distill { wanted * 2 } else { wanted };
+
     // Balanced bucket caps across user corrections, recoveries, failures, clean successes, and loops
-    let target = args.max_tasks.max(1);
+    let target = extract_limit;
     let cap_user_corr = ((target as f64) * 0.35).ceil() as usize;
     let cap_recovery = ((target as f64) * 0.35).ceil() as usize;
     let cap_failure = ((target as f64) * 0.30).ceil() as usize;
@@ -780,12 +1097,6 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
     let cap_loop_abort = ((target as f64) * 0.20).ceil() as usize;
     let per_tool_cap = (target / 4).max(2);
 
-    // Oversample slightly when `--self-distill` may drop trivial turns
-    let extract_limit = if args.self_distill {
-        (target * 5) / 4
-    } else {
-        target
-    };
     // Avoid scanning 500MB of ancient logs once we've scanned plenty & have enough diversity
     let max_scan_lines = 4000usize.max(extract_limit * 80);
 
@@ -833,18 +1144,14 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            let raw_text = match m.get("content") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(v) => v.to_string(),
-                                None => String::new(),
-                            };
-                            let is_error = classify_tool_output_error(&raw_text);
-                            let snippet = redact_secrets(take_head_chars(raw_text.trim(), 550));
+                            let raw_text = tool_message_text(m);
+                            let verdict = classify_tool_output(&raw_text);
+                            let snippet = redact_secrets(&cut_middle(raw_text.trim(), 550));
                             tool_outcomes.insert(
                                 tid.to_string(),
                                 ToolOutcome {
                                     tool_name: tname,
-                                    is_error,
+                                    verdict,
                                     snippet,
                                 },
                             );
@@ -884,8 +1191,17 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
                 }
             }
             let has_linked = !linked_outcomes.is_empty();
-            let any_linked_err = linked_outcomes.iter().any(|(_, o)| o.is_error);
-            let all_linked_ok = has_linked && !any_linked_err;
+            let any_linked_err = linked_outcomes.iter().any(|(_, o)| o.verdict == ToolVerdict::Error);
+            // Verified only when every result of this turn's calls is known to be fine; a result
+            // that is unclear verifies nothing.
+            let all_linked_ok = has_linked
+                && resp_tc_pairs.len() == linked_outcomes.len()
+                && linked_outcomes.iter().all(|(_, o)| o.verdict == ToolVerdict::Ok);
+            // The model is answering a tool error in this turn (judged here from the results
+            // themselves; the proxy's `tool_error_in_prompt` signal is a keyword match).
+            let prompt_err = trailing_tool_results(msgs)
+                .into_iter()
+                .any(|m| classify_tool_output(&tool_message_text(m)) == ToolVerdict::Error);
 
             // Detect explicit user correction followed by clean recovery/fix!
             let user_corr_opt = if clean_resp {
@@ -924,18 +1240,15 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
             } else if args.include_tool_errors && any_linked_err {
                 // Exact failing tool call turn whose next-turn result came back ERROR!
                 triggered.push("tool_call_failed");
-                if b("tool_error_in_prompt") {
+                if prompt_err {
                     triggered.push("tool_err");
                 }
                 episode_kind = "tool_failure";
-            } else if args.include_tool_errors && b("tool_error_in_prompt") && clean_resp && all_linked_ok {
+            } else if args.include_tool_errors && prompt_err && clean_resp && all_linked_ok {
                 // Gold-tier: saw a tool error -> emitted a fix -> verified OK next turn!
                 triggered.push("tool_err");
                 triggered.push("verified_recovery");
                 episode_kind = "tool_recovery";
-            } else if args.include_tool_errors && b("tool_error_in_prompt") {
-                triggered.push("tool_err");
-                episode_kind = "tool_failure";
             } else if args.include_successes && clean_resp && all_linked_ok && !resp_tcs.is_empty() {
                 // Verified clean success ("うまくいったもの")
                 triggered.push("verified_tool_success");
@@ -1033,7 +1346,8 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
                     json!({
                         "tool_call_id": tid,
                         "tool_name": o.tool_name,
-                        "is_error": o.is_error,
+                        "is_error": o.verdict == ToolVerdict::Error,
+                        "verdict": o.verdict.as_str(),
                         "snippet": o.snippet,
                     })
                 })
@@ -1057,8 +1371,8 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
             if !outcomes_json.is_empty() {
                 task_obj.insert("observed_tool_outcomes".into(), Value::Array(outcomes_json));
             }
-            if b("tool_error_in_prompt") {
-                if let Some(pe) = last_tool_error_snippet(&trimmed) {
+            if prompt_err {
+                if let Some(pe) = last_tool_error_snippet(msgs) {
                     task_obj.insert("prior_error_snippet".into(), json!(pe));
                 }
             }
@@ -1131,4 +1445,232 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
     );
     println!("[tsuki-distill] Wrote -> {}", args.out_jsonl.display());
     Ok(dreams.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verdict(s: &str) -> ToolVerdict {
+        classify_tool_output(s)
+    }
+
+    #[test]
+    fn data_that_mentions_errors_is_not_a_failed_call() {
+        // A source file read with `cat`: the words are in the data, not in the tool's report.
+        let source = "MASK = (1 << 64) - 1\n\ndef time_multiply(a, b):\n    # raise an error on invalid input\n    if b == 0:\n        raise ValueError('invalid divisor')\n    return (a * b) & MASK\n";
+        assert_ne!(verdict(source), ToolVerdict::Error);
+        // A chat log read with `cat`.
+        assert_ne!(verdict("Hi\n[User current time: 2026-12-09 11:50]\nHi! How can I help?\nThe build failed yesterday, can you look?"), ToolVerdict::Error);
+        // Test output that prints numbers under a heading with the word "error".
+        assert_ne!(verdict("OLD inv-multiply: 1135527163341905 -> [1135, 972]\nmax error = 0 ticks\nall 2000 cases match"), ToolVerdict::Error);
+        // Such results are not counted as verified successes either.
+        assert_eq!(verdict(source), ToolVerdict::Unclear);
+    }
+
+    #[test]
+    fn ordinary_results_are_ok() {
+        assert_eq!(verdict(r#"{"events":[]}"#), ToolVerdict::Ok);
+        assert_eq!(verdict(r#"{"ok":true,"path":"x.html","edits":[{"line":1113,"replaced":1}]}"#), ToolVerdict::Ok);
+        assert_eq!(verdict(r#"{"imapConfigured":true,"lastError":null,"total":34,"emails":[{"subject":"Payment failed"}]}"#), ToolVerdict::Ok);
+        assert_eq!(verdict(r#"{"error": null, "result": "done"}"#), ToolVerdict::Ok);
+        assert_eq!(verdict("total 12\n-rw-r--r-- 1 user user 120 notes.txt"), ToolVerdict::Ok);
+        assert_eq!(verdict("build finished\nexit code: 0"), ToolVerdict::Ok);
+        // A long result the client shortened: the preview is the start of a JSON result.
+        assert_eq!(
+            verdict(r#"{"truncated":true,"originalChars":15554,"preview":"{\"imapConfigured\":true,\"lastError\":null,\"emails\":[{\"subject\":\"Invalid login attempt"}"#),
+            ToolVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn what_the_tool_reports_as_an_error_is_an_error() {
+        assert_eq!(verdict("Traceback (most recent call last):\n  File \"gpt_tools.py\", line 12, in <module>\nKeyError: 'x'"), ToolVerdict::Error);
+        assert_eq!(verdict("Error running 'extract': Traceback (most recent call last): ..."), ToolVerdict::Error);
+        assert_eq!(verdict("cat: /sd/py/nope.py: No such file or directory"), ToolVerdict::Error);
+        assert_eq!(verdict("running tests...\n3 passed\nexit code: 2"), ToolVerdict::Error);
+        assert_eq!(verdict("some output\nmore output\nValueError: bad value"), ToolVerdict::Error);
+        assert_eq!(verdict(r#"{"ok":false,"message":"file is locked"}"#), ToolVerdict::Error);
+        assert_eq!(verdict(r#"{"error":"old_string not found in file"}"#), ToolVerdict::Error);
+        assert_eq!(verdict(r#"{"isError":true,"content":[{"type":"text","text":"boom"}]}"#), ToolVerdict::Error);
+        assert_eq!(verdict(r#"{"content":[{"type":"text","text":"Error: page.goto: Timeout 50000ms exceeded"}]}"#), ToolVerdict::Error);
+        assert_eq!(verdict(r#"{"stdout":"","stderr":"bash: foo: command not found","exit_code":127}"#), ToolVerdict::Error);
+        assert_eq!(verdict(r#"{"truncated":true,"preview":"{\"ok\":false,\"error\":\"quota exceeded"}"#), ToolVerdict::Error);
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"role": "user", "content": text})
+    }
+    fn call(id: &str, name: &str, args: &str) -> Value {
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": args}}]})
+    }
+    fn result(id: &str, text: &str) -> Value {
+        json!({"role": "tool", "tool_call_id": id, "content": text})
+    }
+    fn roles(msgs: &[Value]) -> Vec<&str> {
+        msgs.iter().map(msg_role).collect()
+    }
+    /// Every tool result in the conversation follows the assistant message that made its call.
+    fn no_orphan_results(msgs: &[Value]) -> bool {
+        let mut open: HashSet<String> = HashSet::new();
+        for m in msgs {
+            match msg_role(m) {
+                "tool" => {
+                    let id = m.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
+                    if !open.contains(id) {
+                        return false;
+                    }
+                }
+                _ => {
+                    open.clear();
+                    if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                        open.extend(tcs.iter().filter_map(|t| t.get("id").and_then(|v| v.as_str()).map(String::from)));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn trimming_keeps_the_request_and_the_call_with_its_result() {
+        // A huge tool result used to push the user's request and the call itself out.
+        let big = format!("START {} END", "x".repeat(20_000));
+        let msgs = vec![
+            json!({"role": "system", "content": "You are an assistant."}),
+            user("Please check my calendar for today."),
+            call("c1", "list_events", r#"{"days":1}"#),
+            result("c1", &big),
+        ];
+        let t = trim_messages(&msgs, 4000);
+        assert_eq!(roles(&t), ["system", "user", "assistant", "tool"]);
+        assert_eq!(t[1]["content"], "Please check my calendar for today.");
+        let kept = t[3]["content"].as_str().unwrap();
+        assert!(kept.starts_with("START") && kept.ends_with("END"), "start and end of the result are kept");
+        assert!(kept.contains("characters omitted"));
+        assert!(t.iter().map(msg_chars).sum::<usize>() <= 4000);
+        assert!(no_orphan_results(&t));
+    }
+
+    #[test]
+    fn trimming_drops_whole_steps_oldest_first() {
+        let mut msgs = vec![json!({"role": "system", "content": "sys"}), user("Find the bug in time_mul.py and fix it.")];
+        for i in 0..12 {
+            msgs.push(call(&format!("c{i}"), "run_python", &format!("{{\"code\":\"step {i} {}\"}}", "y".repeat(300))));
+            msgs.push(result(&format!("c{i}"), &format!("output of step {i} {}", "z".repeat(500))));
+        }
+        let t = trim_messages(&msgs, 4000);
+        assert_eq!(msg_role(&t[0]), "system");
+        assert_eq!(t[1]["content"], "Find the bug in time_mul.py and fix it.", "the request survives a long tool loop");
+        assert!(no_orphan_results(&t));
+        // The newest step is there, the oldest is not.
+        let all = serde_json::to_string(&t).unwrap();
+        assert!(all.contains("output of step 11") && all.contains("step 11 "));
+        assert!(!all.contains("output of step 0 "));
+        // Steps are whole: as many calls as results.
+        let n_calls = t.iter().filter(|m| m.get("tool_calls").is_some()).count();
+        let n_results = t.iter().filter(|m| msg_role(m) == "tool").count();
+        assert_eq!(n_calls, n_results);
+        assert!(n_calls >= 2);
+    }
+
+    #[test]
+    fn trimming_keeps_parallel_calls_together_and_drops_stray_results() {
+        let msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            result("gone", "a result whose call is not in the conversation"),
+            user("Check mail and calendar."),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "check_emails", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "list_events", "arguments": "{}"}}]}),
+            result("a", &"m".repeat(9000)),
+            result("b", r#"{"events":[]}"#),
+        ];
+        let t = trim_messages(&msgs, 3000);
+        assert_eq!(roles(&t), ["system", "user", "assistant", "tool", "tool"]);
+        assert!(no_orphan_results(&t));
+        assert_eq!(t[4]["content"], r#"{"events":[]}"#);
+    }
+
+    #[test]
+    fn pictures_become_a_marker() {
+        let picture = json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(50_000))}});
+        let msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "What is in this picture?"}, picture]}),
+        ];
+        for limit in [100, 4000] {
+            let t = trim_messages(&msgs, limit);
+            assert_eq!(t[1]["content"], "What is in this picture?\n[image]");
+            assert!(serde_json::to_string(&t).unwrap().len() < 500);
+        }
+    }
+
+    #[test]
+    fn a_short_conversation_is_left_as_it_is() {
+        let msgs = vec![json!({"role": "system", "content": "sys"}), user("hi"), json!({"role": "assistant", "content": "hello"}), user("thanks")];
+        assert_eq!(trim_messages(&msgs, 4000), msgs);
+    }
+
+    // ---- whole pipeline on a small synthetic log ----
+
+    fn log_line(messages: Vec<Value>, response: Value, signals: Value) -> String {
+        let tools = json!([{"type": "function", "function": {"name": "run_python", "description": "Run Python code", "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}}},
+                           {"type": "function", "function": {"name": "command_with_return", "description": "Run a shell command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}]);
+        json!({"ts": "2026-12-10T00:00:00Z", "user": "u", "request": {"messages": messages, "tools": tools, "max_tokens": 1024}, "response": response, "signals": signals}).to_string()
+    }
+    fn resp_call(id: &str, name: &str, args: &str) -> Value {
+        json!({"content": "", "finish_reason": "tool_calls", "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": args}}]})
+    }
+
+    #[test]
+    fn episodes_are_labelled_from_what_the_tools_reported() {
+        let dir = std::env::temp_dir().join(format!("tsuki_distill_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let logs = dir.join("logs").join("u");
+        fs::create_dir_all(&logs).unwrap();
+        let sys = json!({"role": "system", "content": "You are an assistant."});
+        let no_sig = json!({});
+        // Conversation A: `cat` of a file whose text contains "error" -> not a failure.
+        let a_req = user("Show me time_mul.py");
+        let a_call = call("a1", "command_with_return", r#"{"command":"cat /sd/py/time_mul.py"}"#);
+        let a_res = result("a1", "MASK = 1\n# raise an error on invalid input\ndef f(): pass");
+        // Conversation B: a failing call, then a fix that works.
+        let b_req = user("Run the timing test.");
+        let b_call1 = call("b1", "run_python", r#"{"code":"import time_mul\ntime_mul.run()"}"#);
+        let b_res1 = result("b1", "Traceback (most recent call last):\n  File \"x.py\", line 1\nModuleNotFoundError: No module named 'time_mul'");
+        let b_call2 = call("b2", "run_python", r#"{"code":"import sys\nsys.path.append('/sd/py')\nimport time_mul\ntime_mul.run()"}"#);
+        let b_res2 = result("b2", "all 2000 cases match\nexit code: 0");
+        let lines = [
+            log_line(vec![sys.clone(), a_req.clone()], resp_call("a1", "command_with_return", r#"{"command":"cat /sd/py/time_mul.py"}"#), no_sig.clone()),
+            log_line(vec![sys.clone(), a_req, a_call, a_res], json!({"content": "Here is the file, it defines f().", "finish_reason": "stop"}), no_sig.clone()),
+            log_line(vec![sys.clone(), b_req.clone()], resp_call("b1", "run_python", r#"{"code":"import time_mul\ntime_mul.run()"}"#), no_sig.clone()),
+            log_line(vec![sys.clone(), b_req.clone(), b_call1.clone(), b_res1.clone()], resp_call("b2", "run_python", r#"{"code":"import sys\nsys.path.append('/sd/py')\nimport time_mul\ntime_mul.run()"}"#), json!({"tool_error_in_prompt": true})),
+            log_line(vec![sys, b_req, b_call1, b_res1, b_call2, b_res2], json!({"content": "The timing test passes: all 2000 cases match.", "finish_reason": "stop"}), no_sig),
+        ];
+        fs::write(logs.join("2026-12-10.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let out = dir.join("episodes.jsonl");
+        let args = DistillArgs { waking_log_dir: dir.join("logs"), out_jsonl: out.clone(), ..DistillArgs::default() };
+        let n = run_distill(&args).unwrap();
+        let eps: Vec<Value> = fs::read_to_string(&out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(n, eps.len());
+        let kind_of = |call_id: &str| -> Vec<String> {
+            eps.iter()
+                .filter(|e| e["observed_response"]["tool_calls"][0]["id"] == call_id)
+                .map(|e| e["episode_kind"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(kind_of("a1"), Vec::<String>::new(), "an unclear result is neither a success nor a failure");
+        assert_eq!(kind_of("b1"), ["tool_failure"]);
+        assert_eq!(kind_of("b2"), ["tool_recovery"]);
+        for e in &eps {
+            let msgs = e["messages"].as_array().unwrap();
+            assert!(msgs.iter().any(|m| msg_role(m) == "user"), "every episode keeps the user's request");
+            assert!(no_orphan_results(msgs));
+        }
+        let rec = eps.iter().find(|e| e["episode_kind"] == "tool_recovery").unwrap();
+        assert!(rec["prior_error_snippet"].as_str().unwrap().contains("ModuleNotFoundError"));
+    }
 }

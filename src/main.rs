@@ -303,7 +303,7 @@ fn cmd_distill(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --out <JSONL>           Output tasks JSONL (default: tasks/distilled_waking.jsonl)\n  \
                        --user <ID>             Filter to user folder (repeatable)\n  \
                        --max-tasks <N>         Max distilled episodes (default: 24)\n  \
-                       --max-chars <N>         Max trimmed prompt chars (default: 6000)\n  \
+                       --max-chars <N>         Max trimmed prompt chars (default: 4000)\n  \
                        --max-tools <N>         Prune tool schemas to N relevant tools (default: 8)\n  \
                        --no-successes          Skip verified clean-success tool episodes\n  \
                        --no-expected-tool      Do not infer expected_tool from recoveries/successes\n  \
