@@ -7,7 +7,8 @@
     2. Initializes Tsuki's local store (`overlays/`, `skills/`, `reports/`, `data/waking_logs/`).
     3. Wires `SMALLTIDE_OVERLAY` into your SmallTide `.env` preset(s) (with `.bak` backup) so SmallTide
        automatically loads your latest promoted dream overlay with 0% serving slowdown.
-    4. Optionally registers the Windows Task Scheduler nightly dream job (`TsukiNightlyDream`).
+    4. Writes Tsuki's settings file `tsuki.env` (proxy address, model server, nightly dream time).
+       The waking-log proxy starts the nightly dream; no Windows scheduled task is registered.
 
 .EXAMPLE
     .\install.ps1
@@ -158,15 +159,36 @@ if (-not $NoEnvPatch) {
     Write-Host "[4/5] Skipping SmallTide .env wiring (-NoEnvPatch)."
 }
 
-# 5. Register nightly Windows Scheduled Task
-if (-not $NoSchedule) {
-    Write-Host "[5/5] Registering Windows nightly dream task (TsukiNightlyDream @ $DreamTime, idle >= ${IdleMins}m)..."
-    & $TsukiExe schedule install --time $DreamTime --idle-mins $IdleMins --base-url $BaseUrl --model $ModelName --model-dir $ModelDir
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "      Warning: Task Scheduler registration failed (try running PowerShell as Administrator)." -ForegroundColor DarkYellow
+# 5. Tsuki's own settings file (tsuki.env). The waking-log proxy reads it and starts the nightly dream.
+function Set-TsukiEnvLine([string]$Path, [string]$Key, [string]$Value) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in [System.IO.File]::ReadAllLines($Path)) { $lines.Add($l) }
+    $pattern = '^\s*#?\s*' + [regex]::Escape($Key) + '='
+    $done = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if (-not $done -and $lines[$i] -match $pattern) { $lines[$i] = "$Key=$Value"; $done = $true }
     }
+    if (-not $done) { $lines.Add("$Key=$Value") }
+    [System.IO.File]::WriteAllLines($Path, $lines, (New-Object System.Text.UTF8Encoding($false)))
+}
+$TsukiEnv = Join-Path $TsukiRoot "tsuki.env"
+$DreamAt = if ($NoSchedule) { "off" } else { $DreamTime }
+if (-not (Test-Path $TsukiEnv)) {
+    Write-Host "[5/5] Writing Tsuki settings: tsuki.env (nightly dream at $DreamAt, idle >= ${IdleMins}m)..."
+    Copy-Item -Path (Join-Path $TsukiRoot "tsuki.env.example") -Destination $TsukiEnv
+    Set-TsukiEnvLine $TsukiEnv "TSUKI_SERVER" $BaseUrl
+    Set-TsukiEnvLine $TsukiEnv "TSUKI_DREAM_AT" $DreamAt
+    Set-TsukiEnvLine $TsukiEnv "TSUKI_IDLE_MINS" "$IdleMins"
+    Set-TsukiEnvLine $TsukiEnv "TSUKI_MODEL" $ModelName
+    Set-TsukiEnvLine $TsukiEnv "TSUKI_MODEL_DIR" $ModelDir
 } else {
-    Write-Host "[5/5] Skipping nightly schedule registration (-NoSchedule)."
+    # Keep the user's file; change only what was asked for on this command line.
+    Write-Host "[5/5] Keeping existing Tsuki settings: tsuki.env"
+    if ($PSBoundParameters.ContainsKey('BaseUrl'))   { Set-TsukiEnvLine $TsukiEnv "TSUKI_SERVER" $BaseUrl }
+    if ($PSBoundParameters.ContainsKey('DreamTime') -or $NoSchedule) { Set-TsukiEnvLine $TsukiEnv "TSUKI_DREAM_AT" $DreamAt }
+    if ($PSBoundParameters.ContainsKey('IdleMins'))  { Set-TsukiEnvLine $TsukiEnv "TSUKI_IDLE_MINS" "$IdleMins" }
+    if ($PSBoundParameters.ContainsKey('ModelName')) { Set-TsukiEnvLine $TsukiEnv "TSUKI_MODEL" $ModelName }
+    if ($PSBoundParameters.ContainsKey('ModelDir'))  { Set-TsukiEnvLine $TsukiEnv "TSUKI_MODEL_DIR" $ModelDir }
 }
 
 Write-Host ""
@@ -174,11 +196,12 @@ Write-Host "====================================================================
 Write-Host "  Tsuki installation complete!" -ForegroundColor Green
 Write-Host "========================================================================" -ForegroundColor Green
 Write-Host "  Active Overlay : $ActiveOverlayPath"
-Write-Host "  Nightly Dream  : $DreamTime daily (skips if waking_logs active within ${IdleMins}m)"
+Write-Host "  Settings       : $TsukiEnv"
+Write-Host "  Nightly Dream  : $DreamAt, started by the proxy once no request has arrived for ${IdleMins}m (keep tsuki-proxy.cmd running)"
 Write-Host ""
 Write-Host "  Quick Commands:"
 Write-Host "    Status       : `"$TsukiExe`" status"
 Write-Host "    Dream Now    : `"$TsukiExe`" sleep --opsd --auto-promote --consolidate-skills"
 Write-Host "    Rollback     : `"$TsukiExe`" rollback"
-Write-Host "    Serve w/ Ov  : smalltide-cli serve .env.qwen4.rtx-pro-6000 --overlay auto"
+Write-Host "    Proxy        : .\tsuki-proxy.cmd   (logs the day, starts the nightly dream)"
 Write-Host ""

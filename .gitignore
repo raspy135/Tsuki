@@ -10,6 +10,9 @@ tasks/distilled_waking.jsonl
 *.pt
 *.gguf
 
+# Machine-local settings (copied from tsuki.env.example by the installer)
+/tsuki.env
+
 # Python
 __pycache__/
 *.py[cod]

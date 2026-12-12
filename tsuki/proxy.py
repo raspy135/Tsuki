@@ -138,6 +138,12 @@ class ProxyState:
     ignore_users: set[str] = field(default_factory=set)
     retry_window_secs: float = 600.0
     lock: threading.Lock = field(default_factory=threading.Lock)
+    # Nightly dream timer (tsuki/night.py): requests in flight, time of the last one, and
+    # whether a dream is running right now (the model server may be stopped for it).
+    active_requests: int = 0
+    last_activity: float = field(default_factory=time.time)
+    dreaming: bool = False
+    night: dict[str, Any] = field(default_factory=dict)
     recent_prompts: dict[tuple[str, str], tuple[float, str]] = field(default_factory=dict)
     stats: dict[str, Any] = field(default_factory=lambda: {
         "started_at": _now_utc_iso(),
@@ -243,6 +249,23 @@ class ProxyState:
     def note_skipped(self) -> None:
         with self.lock:
             self.stats["skipped_by_policy"] += 1
+
+    def begin_activity(self) -> None:
+        with self.lock:
+            self.active_requests += 1
+            self.last_activity = time.time()
+
+    def end_activity(self) -> None:
+        with self.lock:
+            self.active_requests = max(0, self.active_requests - 1)
+            self.last_activity = time.time()
+
+    def idle_seconds(self) -> float:
+        """Seconds since the last request ended; 0 while one is still being answered."""
+        with self.lock:
+            if self.active_requests > 0:
+                return 0.0
+            return max(0.0, time.time() - self.last_activity)
 
     def append_record(self, user_id: str, record: dict[str, Any]) -> Path:
         clean = self._redact_obj(record)
@@ -461,6 +484,8 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     "log_dir": str(state.log_dir),
                     "log_users_allowlist": sorted(state.log_users) if state.log_users is not None else None,
                     "ignore_users": sorted(state.ignore_users),
+                    "night": dict(state.night),
+                    "idle_secs": round(max(0.0, time.time() - state.last_activity), 1) if state.active_requests == 0 else 0.0,
                 }
             data = json.dumps(payload, indent=2).encode("utf-8")
             self.send_response(200)
@@ -479,6 +504,10 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
 
             body = self._read_request_body()
+            if self.command == "POST":
+                # Any POST is work for the model server: it keeps the nightly dream waiting.
+                state.begin_activity()
+                self._tsuki_counted = True
             is_chat_path = self.command == "POST" and clean_path in LOGGED_PATHS
             req_json: dict[str, Any] | None = None
             if is_chat_path and body:
@@ -512,8 +541,20 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 conn.request(self.command, upstream_path, body=body, headers=self._forward_headers(len(body)))
                 up_resp = conn.getresponse()
             except Exception as exc:
-                err = json.dumps({"error": {"message": f"tsuki upstream error: {exc}", "type": "proxy_error"}}).encode("utf-8")
-                self.send_response(502)
+                if state.dreaming:
+                    # The nightly dream may have stopped the model server to free the GPU.
+                    code = 503
+                    err_obj = {
+                        "message": "Tsuki is dreaming: the model server is away while the nightly dream runs and comes back when it ends.",
+                        "type": "tsuki_dreaming",
+                    }
+                else:
+                    code = 502
+                    err_obj = {"message": f"tsuki upstream error: {exc}", "type": "proxy_error"}
+                err = json.dumps({"error": err_obj}).encode("utf-8")
+                self.send_response(code)
+                if code == 503:
+                    self.send_header("Retry-After", "60")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(err)))
                 self.send_header("Connection", "close")
@@ -698,20 +739,28 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 flush=True,
             )
 
+        def _proxy_counted(self) -> None:
+            self._tsuki_counted = False
+            try:
+                self._proxy()
+            finally:
+                if self._tsuki_counted:
+                    state.end_activity()
+
         def do_GET(self) -> None:
-            self._proxy()
+            self._proxy_counted()
 
         def do_POST(self) -> None:
-            self._proxy()
+            self._proxy_counted()
 
         def do_PUT(self) -> None:
-            self._proxy()
+            self._proxy_counted()
 
         def do_DELETE(self) -> None:
-            self._proxy()
+            self._proxy_counted()
 
         def do_OPTIONS(self) -> None:
-            self._proxy()
+            self._proxy_counted()
 
     return TsukiProxyHandler
 
@@ -731,7 +780,9 @@ def serve_proxy(
     user_keys: dict[str, str] | None = None,
     log_users: list[str] | None = None,
     ignore_users: list[str] | None = None,
+    settings: Any = None,
 ) -> None:
+    """`settings` (a `tsuki.night.Settings`) turns on the nightly dream timer."""
     if ":" in listen:
         host, port_s = listen.rsplit(":", 1)
         port = int(port_s)
@@ -749,6 +800,11 @@ def serve_proxy(
         log_users=allow_set,
         ignore_users=ignore_set,
     )
+    dreamer = None
+    if settings is not None:
+        from .night import NightDreamer, remove_legacy_schedule
+
+        dreamer = NightDreamer(settings, state)  # also checks TSUKI_DREAM_AT before the port is opened
     server = ReusableThreadingHTTPServer((host, port), _make_handler(state))
     print(f"[tsuki-proxy] Listening on http://{host}:{port} -> upstream {upstream}", flush=True)
     print(f"[tsuki-proxy] Waking logs -> {state.log_dir}/<user>/YYYY-MM-DD.jsonl", flush=True)
@@ -758,6 +814,16 @@ def serve_proxy(
     if ignore_set:
         print(f"[tsuki-proxy] Ignoring users: {sorted(ignore_set)}", flush=True)
     print(f"[tsuki-proxy] Live stats  -> http://{host}:{port}/tsuki/stats", flush=True)
+    if dreamer is not None:
+        for line in dreamer.describe():
+            print(line, flush=True)
+        if dreamer.enabled:
+            # An earlier Tsuki registered the night with the OS scheduler; with both in
+            # place the dream would run twice.
+            note = remove_legacy_schedule()
+            if note:
+                print(note, flush=True)
+            dreamer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

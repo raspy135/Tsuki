@@ -9,13 +9,15 @@ SMALLTIDE_DIR="${SMALLTIDE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)/smalltide}"
 DREAM_TIME="00:00"
 IDLE_MINS="20"
 NO_SCHEDULE=0
+DREAM_TIME_SET=0
+IDLE_MINS_SET=0
 NO_ENV_PATCH=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --smalltide-dir) SMALLTIDE_DIR="$2"; shift 2 ;;
-    --dream-time)    DREAM_TIME="$2"; shift 2 ;;
-    --idle-mins)     IDLE_MINS="$2"; shift 2 ;;
+    --dream-time)    DREAM_TIME="$2"; DREAM_TIME_SET=1; shift 2 ;;
+    --idle-mins)     IDLE_MINS="$2"; IDLE_MINS_SET=1; shift 2 ;;
     --no-schedule)   NO_SCHEDULE=1; shift ;;
     --no-env-patch)  NO_ENV_PATCH=1; shift ;;
     -h|--help)
@@ -67,17 +69,36 @@ else
   echo "[2/3] Skipping .env patch (--no-env-patch)"
 fi
 
-if [[ "$NO_SCHEDULE" -eq 0 ]]; then
-  echo "[3/3] Registering nightly cron job (${DREAM_TIME}, idle >= ${IDLE_MINS} min)..."
-  (cd "$SCRIPT_DIR" && ./target/release/tsuki schedule install --time "$DREAM_TIME" --idle-mins "$IDLE_MINS") || true
+# Tsuki's own settings file (tsuki.env). The waking-log proxy reads it and starts the nightly dream;
+# no cron job is registered.
+set_env_line() {  # file key value: replace the first (possibly commented) KEY= line, else append
+  local f="$1" k="$2" v="$3"
+  if grep -qE "^[[:space:]]*#?[[:space:]]*${k}=" "$f"; then
+    awk -v k="$k" -v v="$v" '!done && $0 ~ "^[[:space:]]*#?[[:space:]]*" k "=" { print k "=" v; done=1; next } { print }' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  else
+    printf '%s=%s\n' "$k" "$v" >> "$f"
+  fi
+}
+TSUKI_ENV="$SCRIPT_DIR/tsuki.env"
+DREAM_AT="$DREAM_TIME"
+[[ "$NO_SCHEDULE" -eq 1 ]] && DREAM_AT="off"
+if [[ ! -f "$TSUKI_ENV" ]]; then
+  echo "[3/3] Writing Tsuki settings: tsuki.env (nightly dream at ${DREAM_AT}, idle >= ${IDLE_MINS} min)..."
+  cp "$SCRIPT_DIR/tsuki.env.example" "$TSUKI_ENV"
+  set_env_line "$TSUKI_ENV" TSUKI_DREAM_AT "$DREAM_AT"
+  set_env_line "$TSUKI_ENV" TSUKI_IDLE_MINS "$IDLE_MINS"
 else
-  echo "[3/3] Skipping cron registration (--no-schedule)"
+  # Keep the user's file; change only what was asked for on this command line.
+  echo "[3/3] Keeping existing Tsuki settings: tsuki.env"
+  if [[ "$DREAM_TIME_SET" -eq 1 || "$NO_SCHEDULE" -eq 1 ]]; then set_env_line "$TSUKI_ENV" TSUKI_DREAM_AT "$DREAM_AT"; fi
+  if [[ "$IDLE_MINS_SET" -eq 1 ]]; then set_env_line "$TSUKI_ENV" TSUKI_IDLE_MINS "$IDLE_MINS"; fi
 fi
 
 chmod +x "$SCRIPT_DIR/tsuki-proxy.sh" "$SCRIPT_DIR/run-tonight.sh" 2>/dev/null || true
 
 echo ""
 echo "=== Tsuki ready on Linux! ==="
-echo "  Proxy (daytime) : ./tsuki-proxy.sh"
+echo "  Settings        : $TSUKI_ENV"
+echo "  Proxy           : ./tsuki-proxy.sh   (logs the day, starts the nightly dream at ${DREAM_AT})"
 echo "  Dream (manual)  : ./run-tonight.sh"
 echo "  Status          : ./target/release/tsuki status"

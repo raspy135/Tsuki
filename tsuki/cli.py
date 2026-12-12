@@ -11,6 +11,7 @@ from .config import load_config
 from .dreams import distill_waking_logs
 from .gate import evaluate_server
 from .overlay import OverlayStore
+from .night import load_settings, parse_dream_at
 from .proxy import serve_proxy
 from .rollout import collect_rollouts, load_tasks
 from .sleep import run_sleep_cycle
@@ -81,14 +82,22 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="tsuki", description="Tsuki (月) — Overnight RLVR/GRPO trainer & waking-log proxy")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_proxy = sub.add_parser("proxy", help="Run transparent OpenAI waking-log proxy")
-    p_proxy.add_argument("--listen", default="0.0.0.0:8000", help="Bind host:port (default 0.0.0.0:8000)")
-    p_proxy.add_argument("--upstream", default="http://127.0.0.1:8001", help="Upstream OpenAI server URL")
-    p_proxy.add_argument("--log-dir", default="data/waking_logs", help="Directory for per-user daily JSONL waking logs")
-    p_proxy.add_argument("--redact", action="append", default=[], help="Optional regex pattern to redact (repeatable)")
-    p_proxy.add_argument("--user-key", action="append", default=[], help="Map exact API key to user: KEY=USER (repeatable)")
-    p_proxy.add_argument("--log-users", action="append", default=[], help="Only log these users (comma-separated or repeatable)")
-    p_proxy.add_argument("--ignore-users", action="append", default=[], help="Never log these users (comma-separated or repeatable)")
+    p_proxy = sub.add_parser(
+        "proxy",
+        help="Run transparent OpenAI waking-log proxy (it also starts the nightly dream)",
+        description="Settings come from TSUKI_* variables: tsuki.env in the Tsuki folder, or real environment "
+        "variables (which win over the file). The options below override both.",
+    )
+    p_proxy.add_argument("--env-file", default=None, help="Settings file to read instead of tsuki.env")
+    p_proxy.add_argument("--listen", default=None, help="Bind host:port (TSUKI_PROXY_LISTEN, default 0.0.0.0:8000)")
+    p_proxy.add_argument("--upstream", default=None, help="Model server URL (TSUKI_SERVER, default http://127.0.0.1:8001)")
+    p_proxy.add_argument("--log-dir", default=None, help="Per-user daily JSONL waking logs (TSUKI_LOG_DIR, default data/waking_logs)")
+    p_proxy.add_argument("--redact", action="append", default=[], help="Regex to redact from logs (TSUKI_REDACT; repeatable)")
+    p_proxy.add_argument("--user-key", action="append", default=[], help="Map exact API key to user: KEY=USER (TSUKI_USER_KEYS; repeatable)")
+    p_proxy.add_argument("--log-users", action="append", default=[], help="Only log these users (TSUKI_LOG_USERS; comma-separated or repeatable)")
+    p_proxy.add_argument("--ignore-users", action="append", default=[], help="Never log these users (TSUKI_IGNORE_USERS; comma-separated or repeatable)")
+    p_proxy.add_argument("--dream-at", default=None, help="Start of the nightly dream, HH:MM local time, or off (TSUKI_DREAM_AT, default 00:00)")
+    p_proxy.add_argument("--idle-mins", type=float, default=None, help="Minutes without a request before the dream starts (TSUKI_IDLE_MINS, default 20)")
 
     p_logs = sub.add_parser("logs", help="Summarize captured daytime waking logs")
     p_logs.add_argument("--log-dir", default="data/waking_logs", help="Directory containing JSONL waking logs")
@@ -123,14 +132,30 @@ def main(argv: list[str] | None = None) -> None:
 
     args = ap.parse_args(argv)
     if args.cmd == "proxy":
+        try:
+            st = load_settings(args.env_file)
+            if args.listen:
+                st.listen = args.listen
+            if args.upstream:
+                st.upstream = args.upstream
+            if args.log_dir:
+                st.log_dir = args.log_dir
+            if args.dream_at is not None:
+                st.dream_at = args.dream_at
+            if args.idle_mins is not None:
+                st.idle_mins = args.idle_mins
+            parse_dream_at(st.dream_at)
+        except (ValueError, FileNotFoundError) as exc:
+            raise SystemExit(f"[tsuki-proxy] {exc}") from None
         serve_proxy(
-            listen=args.listen,
-            upstream=args.upstream,
-            log_dir=args.log_dir,
-            redact=args.redact,
-            user_keys=_parse_user_keys(args.user_key),
-            log_users=_parse_csv(args.log_users) or None,
-            ignore_users=_parse_csv(args.ignore_users),
+            listen=st.listen,
+            upstream=st.upstream,
+            log_dir=st.log_dir,
+            redact=st.redact + args.redact,
+            user_keys={**st.user_keys, **_parse_user_keys(args.user_key)},
+            log_users=(st.log_users + _parse_csv(args.log_users)) or None,
+            ignore_users=st.ignore_users + _parse_csv(args.ignore_users),
+            settings=st,
         )
     elif args.cmd == "logs":
         cmd_logs(Path(args.log_dir), user=args.user)

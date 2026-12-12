@@ -52,7 +52,7 @@
 A dream runs in its own process and loads the model itself. `tsuki dream` and the nightly `tsuki sleep` fit that to the GPU they run on:
 
 1. **Room next to the server?** If the free VRAM holds the whole model (about `21 GiB`), the server keeps running and the dream runs beside it.
-2. **If not, the server makes way.** A SmallTide server on this machine is stopped, the dream runs alone on the GPU, and the server is started again with the command line it was running with. Chat is unavailable for those minutes; `tsuki sleep` only starts when the waking logs have been idle.
+2. **If not, the server makes way.** A SmallTide server on this machine is stopped, the dream runs alone on the GPU, and the server is started again with the command line it was running with. Chat is unavailable for those minutes (the proxy answers `503` with `Retry-After`); the nightly dream only starts once no request has arrived for 20 minutes.
 3. **The dream sizes itself to the VRAM it gets.** Dense weights load as FP8 (`2.18 GiB` instead of `4.34 GiB`), and the experts that do not fit in VRAM are streamed from system RAM by SmallTide's TideLM pager. On Windows the plan follows the VRAM budget the OS reports, and the dream gives up VRAM-resident experts instead of spilling into shared memory when another program takes VRAM.
 
 | Complete dream, 12 sequences (14K context / 2.4K response tokens) | Limited to 15,000 MiB | Limited to 9,200 MiB |
@@ -63,7 +63,8 @@ A dream runs in its own process and loads the model itself. `tsuki dream` and th
 | Result (`tau` / live gain) | `1.0` / `+0.0317` | `1.0` / `+0.0314` |
 | Server stopped → dream → server answering again | verified (answering `12 s` after the dream) | — |
 
-- Measured on an RTX PRO 6000 with the dream limited by `--vram-limit-mb` on a small rollout set; it has not yet been run on a physical 16 GB or 10 GB card.
+- **Larger set:** 54 sequences (79K context / 44K response tokens) limited to 15,000 MiB took `414 s` at a `14,713 MiB` peak (`tau 1.25`, live gain `+0.0192`, live KL `0.0020`). With every expert in VRAM the same set took `365 s`.
+- Measured on an RTX PRO 6000 with the dream limited by `--vram-limit-mb`; it has not yet been run on a physical 16 GB or 10 GB card.
 - **System RAM matters.** The fast path keeps every expert (`16.9 GiB`) in pinned system RAM and swaps them into VRAM in place. Tsuki uses up to 60% of the RAM for this and always leaves 4 GiB free. With less RAM the rest is read from NVMe: on the 9,200 MiB run the first two stages took `201 s` instead of `23 s`.
 - **Restart.** The server is found by its port (`--server <url>`, `TSUKI_SERVER`, default `http://127.0.0.1:8001`; `tsuki sleep` uses `--base-url`) and started again with the same command line, in its own console window on Windows. If it does not answer within 10 minutes, Tsuki prints the command to start it by hand. Stop-and-restart has been run on Windows; the Linux code path has not been run yet.
 
@@ -208,19 +209,19 @@ What `install.ps1` / `install.sh` does automatically:
 2. Updates `smalltide-cli` (Windows, if not running) with `SMALLTIDE_OVERLAY` & `--overlay` support.
 3. Initializes `overlays/`, `skills/`, `reports/`, and `data/waking_logs/`.
 4. Wires `SMALLTIDE_OVERLAY=<tsuki>/overlays/current/overlay.safetensors` into your SmallTide `.env.qwen4*` preset (creating a `.bak` backup first). If no dream has run yet, SmallTide gracefully starts with base weights.
-5. Registers the nightly job (Windows Task Scheduler `TsukiNightlyDream` or Linux user `crontab`, default `00:00` daily, skips if waking logs had activity within 20 minutes).
+5. Writes Tsuki's settings file `tsuki.env` (proxy address and port, model server, nightly dream at `00:00` once no request has arrived for 20 minutes). The waking-log proxy starts the nightly dream; nothing is registered with Windows Task Scheduler or `cron`.
 
 Optional flags:
 ```powershell
 # Windows
 .\install.ps1 -SmallTideDir C:\path\to\smalltide -DreamTime 02:30 -IdleMins 20
-.\install.ps1 -NoSchedule      # Skip Task Scheduler registration
+.\install.ps1 -NoSchedule      # Nightly dream off (TSUKI_DREAM_AT=off)
 .\install.ps1 -NoEnvPatch      # Don't touch SmallTide .env files
 ```
 ```bash
 # Linux / DGX Spark
 ./install.sh --smalltide-dir ../smalltide --dream-time 02:30 --idle-mins 20
-./install.sh --no-schedule     # Skip crontab registration
+./install.sh --no-schedule     # Nightly dream off (TSUKI_DREAM_AT=off)
 ./install.sh --no-env-patch    # Don't touch SmallTide .env files
 ```
 
@@ -242,32 +243,53 @@ At startup you will see:
 ```
 Overlays are merged directly into the weights before BF16 upload / FP8 row quantization — **0% runtime inference overhead**. Whenever a nightly dream promotes a new overlay (or you run `tsuki rollback`), Tsuki automatically calls SmallTide's **`POST /v1/overlay/reload`** endpoint to hot-swap all 80 dense targets directly on GPU in **~1.1 seconds** with **zero downtime** and no server restart needed.
 
-### Step 3 — Route Daytime Traffic Through the Waking-Log Proxy (Optional, for Overnight Self-Distillation)
+### Step 3 — Run the Waking-Log Proxy (Logs the Day, Starts the Nightly Dream)
 
 ```powershell
 .\tsuki-proxy.cmd
 ```
-Point your agent/client at `http://127.0.0.1:8000` (which forwards cleanly to SmallTide on `:8001`). Add `#nolearn` to any message you want excluded; PII (emails, paths, API keys) is automatically redacted during distillation.
+```bash
+./tsuki-proxy.sh
+```
+Point your agent/client at `http://127.0.0.1:8000` (which forwards cleanly to SmallTide on `:8001`) and leave the proxy running. Add `#nolearn` to any message you want excluded; PII (emails, paths, API keys) is automatically redacted during distillation.
 
-The port and addresses are not fixed. Options given to `tsuki-proxy.cmd` replace its defaults:
+The proxy does two jobs:
 
-| Option | Default | Meaning |
+1. **By day** it records the conversations that pass through it (`data/waking_logs/<user>/YYYY-MM-DD.jsonl`). They are what the night learns from.
+2. **At night** it starts the dream. Once a day, after `TSUKI_DREAM_AT`, as soon as no request has arrived for `TSUKI_IDLE_MINS` minutes, it runs `tsuki sleep` in the Tsuki folder and writes its output to `reports/sleep_<date>.log`. No Windows Task Scheduler or `cron` entry is involved.
+
+#### Settings: `tsuki.env`
+
+All settings are `TSUKI_*` variables in `tsuki.env` in the Tsuki folder (the installer creates it from [`tsuki.env.example`](tsuki.env.example)). Edit the file and restart the proxy.
+
+| Variable | Default | Meaning |
 | :--- | :--- | :--- |
-| `--listen <host:port>` | `0.0.0.0:8000` | Where the proxy accepts requests. `0.0.0.0` means every network interface of this PC; `127.0.0.1` means this PC only. |
-| `--upstream <url>` | `http://127.0.0.1:8001` | The model server the requests are forwarded to. |
-| `--log-dir <dir>` | `data\waking_logs` | Where the daily conversation logs used for self-distillation are written. |
-| `--user-key <KEY=USER>` | none | Files the conversations of the client using API key `KEY` under `USER` (repeatable). |
+| `TSUKI_PROXY_LISTEN` | `0.0.0.0:8000` | Address and port the proxy accepts requests on. `0.0.0.0` means every network interface of this PC; `127.0.0.1` means this PC only. |
+| `TSUKI_SERVER` | `http://127.0.0.1:8001` | The model server requests are forwarded to. The nightly dream uses the same server. |
+| `TSUKI_LOG_DIR` | `data/waking_logs` | Where the daily conversation logs are written. |
+| `TSUKI_REDACT` | none | Regular expression; matching text is replaced by `[REDACTED]` in the logs. Join several with `\|`. |
+| `TSUKI_USER_KEYS` | none | `KEY=USER,KEY=USER`: files the conversations of the client using API key `KEY` under `USER`. |
+| `TSUKI_LOG_USERS` | everyone | Comma-separated users to log; nobody else is logged. |
+| `TSUKI_IGNORE_USERS` | none | Comma-separated users that are never logged. |
+| `TSUKI_DREAM_AT` | `00:00` | Local time (`HH:MM`) from which the nightly dream may start. `off` turns it off. |
+| `TSUKI_IDLE_MINS` | `20` | Minutes without a request before the dream starts. |
+| `TSUKI_DREAM_WINDOW_HOURS` | `6` | How long after `TSUKI_DREAM_AT` the proxy keeps waiting for a quiet moment. After that the night is skipped. |
+| `TSUKI_MODEL` / `TSUKI_MODEL_DIR` | Qwen4-35B-A3B in `../smalltide/models/` | Model name on the server and model folder for the dream. |
+| `TSUKI_SLEEP_ARGS` | none | Extra options for the nightly `tsuki sleep`. |
 
-```powershell
-# This PC only, on port 9000:
-.\tsuki-proxy.cmd --listen 127.0.0.1:9000
-
-# A SmallTide server on another port:
-.\tsuki-proxy.cmd --upstream http://127.0.0.1:8002
+```ini
+# tsuki.env: this PC only, on port 9000, a SmallTide server on port 8002, dream after 02:30
+TSUKI_PROXY_LISTEN=127.0.0.1:9000
+TSUKI_SERVER=http://127.0.0.1:8002
+TSUKI_DREAM_AT=02:30
 ```
 
-- **The default is open to your local network.** With `0.0.0.0`, any machine that can reach this PC can use the model through the proxy, and those conversations are logged too. The proxy does not ask for a password: API keys only decide whose log a conversation goes into. Use `--listen 127.0.0.1:8000` unless other machines are meant to connect.
-- The proxy is the one part of Tsuki that runs on Python (`python -m tsuki proxy`, standard library only), so Python 3 has to be on `PATH`. Run `python -m tsuki proxy --help` for the full list of options.
+- **Order of precedence:** an environment variable of the same name wins over `tsuki.env`, and an option on the proxy's command line (`python -m tsuki proxy --help`) wins over both.
+- **The default is open to your local network.** With `0.0.0.0`, any machine that can reach this PC can use the model through the proxy, and those conversations are logged too. The proxy does not ask for a password: API keys only decide whose log a conversation goes into. Set `TSUKI_PROXY_LISTEN=127.0.0.1:8000` unless other machines are meant to connect.
+- **The proxy has to be running for the night to happen.** If it is not running at `TSUKI_DREAM_AT`, the dream starts when the proxy comes up within the window, or not at all that night. A dream that fails is not started again the same night; `.\run-tonight.cmd` runs one by hand.
+- **While a dream has the model server stopped** (GPUs that cannot hold both), the proxy answers `503` with `Retry-After: 60` and the reason. `http://127.0.0.1:8000/tsuki/stats` shows whether a dream is running and when the last one ran.
+- **Upgrading from an earlier install:** the nightly job that earlier versions registered (Windows task `TsukiNightlyDream`, or the tagged `crontab` line on Linux) is removed when the proxy starts, so the dream does not run twice. With `TSUKI_DREAM_AT=off` the proxy leaves it alone.
+- The proxy is the one part of Tsuki that runs on Python (`python -m tsuki proxy`, standard library only): Python 3.11 or newer has to be on `PATH`.
 
 ---
 
@@ -289,10 +311,9 @@ The port and addresses are not fixed. Options given to `tsuki-proxy.cmd` replace
 # Atomically roll back to the previous overlay version (14-generation history)
 .\target\release\tsuki.exe rollback
 
-# Manage Windows nightly schedule
-.\target\release\tsuki.exe schedule status
-.\target\release\tsuki.exe schedule install --time 00:00 --idle-mins 20
-.\target\release\tsuki.exe schedule uninstall
+# Nightly dream: started by the proxy (TSUKI_DREAM_AT / TSUKI_IDLE_MINS in tsuki.env).
+# Is a dream running, when did the last one run:
+curl http://127.0.0.1:8000/tsuki/stats
 ```
 
 ---
