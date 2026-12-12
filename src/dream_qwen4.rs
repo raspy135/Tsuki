@@ -859,7 +859,19 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         engine.cfg.vocab_size,
         vram_after_engine as f64 / 1073741824.0,
     );
-    run_dream_qwen4_core(args, &mut engine, &backend, t_total, false).map(|_| ())
+    // A dream that continues from an earlier overlay (every night after the first) needs that
+    // overlay in the GPU weights. BF16 weights are patched layer by layer while the host copies
+    // are built; FP8 weights cannot be patched that way, so SmallTide merges the overlay into the
+    // base weights and quantizes them again, exactly as its server does on a hot reload.
+    let mut gpu_overlay_loaded = false;
+    if dense_fp8 {
+        if let Some(p) = args.init_overlay.as_ref().filter(|p| p.exists()) {
+            engine.reload_overlay(Some(&p.to_string_lossy()))?;
+            eprintln!("[qwen4-dream] Earlier overlay merged into the FP8 weights: {}", p.display());
+            gpu_overlay_loaded = true;
+        }
+    }
+    run_dream_qwen4_core(args, &mut engine, &backend, t_total, false, gpu_overlay_loaded).map(|_| ())
 }
 
 /// Runs a Qwen4 dream **inside a live SmallTide server** (`tsuki serve`), on the engine that is
@@ -926,7 +938,7 @@ pub fn run_dream_qwen4_hosted(
     engine.hosted_dream_begin()?;
     let mark = backend.alloc_mark();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_dream_qwen4_core(args, engine, &backend, t_total, true)
+        run_dream_qwen4_core(args, engine, &backend, t_total, true, false)
     }));
     let st = engine.hosted_dream_end();
 
@@ -1005,8 +1017,12 @@ fn run_dream_qwen4_core(
     backend: &Arc<CudaBackend>,
     t_total: Instant,
     hosted: bool,
+    gpu_overlay_loaded: bool,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let backend: &CudaBackend = backend;
+    // The GPU weights already hold the earlier overlay in hosted mode (the server loaded it) and
+    // when the standalone engine merged it itself (FP8 dense weights).
+    let patch_gpu = !hosted && !gpu_overlay_loaded;
     let tok = load_qwen4_tokenizer(&args.model_dir)?;
     let (used_b1, _) = backend.resident_vram_info().unwrap_or((0, 0));
 
@@ -1034,6 +1050,10 @@ fn run_dream_qwen4_core(
         if p.exists() {
             Some(load_overlay_safetensors(p)?)
         } else {
+            eprintln!(
+                "[qwen4-dream] WARNING: --init-overlay {} does not exist; dreaming from the base weights.",
+                p.display()
+            );
             None
         }
     } else {
@@ -1064,7 +1084,7 @@ fn run_dream_qwen4_core(
                     b: b.clone(),
                 };
                 attn_bf16 = apply_lowrank_to_bf16(&attn_bf16, &ad, 1.0);
-                if !hosted {
+                if patch_gpu {
                     engine.patch_layer_bf16(l, QWEN4_ROLE_ATTN_OUT, &attn_bf16)?;
                 }
             }
@@ -1080,7 +1100,7 @@ fn run_dream_qwen4_core(
                     b: b.clone(),
                 };
                 sh_bf16 = apply_lowrank_to_bf16(&sh_bf16, &ad, 1.0);
-                if !hosted {
+                if patch_gpu {
                     engine.patch_layer_bf16(l, QWEN4_ROLE_SHARED_DOWN, &sh_bf16)?;
                 }
             }
@@ -1107,7 +1127,7 @@ fn run_dream_qwen4_core(
                         b: b.clone(),
                     };
                     v_bf16 = apply_lowrank_to_bf16(&v_bf16, &ad, 1.0);
-                    if !hosted {
+                    if patch_gpu {
                     engine.patch_layer_bf16(l, QWEN4_ROLE_ATTN_VALUE, &v_bf16)?;
                 }
                 }
