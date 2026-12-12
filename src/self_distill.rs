@@ -189,10 +189,21 @@ fn cut_sentence(s: &str, max_chars: usize) -> String {
     }
     let head: String = s.chars().take(max_chars).collect();
     let min_keep = max_chars / 2;
-    let sentence_end = head
-        .char_indices()
-        .filter(|(i, c)| matches!(c, '.' | ';' | '。') && *i >= min_keep)
-        .map(|(i, c)| i + c.len_utf8())
+    // A full stop ends a sentence only when a space follows it: the dots in `System.IO.File`,
+    // `/mnt/c/...` or `file.py` do not.
+    let chars: Vec<(usize, char)> = head.char_indices().collect();
+    let sentence_end = chars
+        .iter()
+        .enumerate()
+        .filter(|(n, (i, c))| {
+            *i >= min_keep
+                && match c {
+                    '。' => true,
+                    '.' | ';' => chars.get(n + 1).map_or(false, |(_, next)| next.is_whitespace()),
+                    _ => false,
+                }
+        })
+        .map(|(_, (i, c))| i + c.len_utf8())
         .last();
     if let Some(end) = sentence_end {
         return head[..end].trim_end_matches(';').trim().to_string();
@@ -1231,6 +1242,11 @@ mod tests {
         let cut = cut_sentence(no_stop, 30);
         assert!(cut.ends_with('…') && !cut.contains("...[truncated]"));
         assert!(no_stop.starts_with(cut.trim_end_matches('…')));
+        // Dots inside code or a path are not sentence ends.
+        let code = "Write the script with [System.IO.File]::WriteAllText(path, text) and run it from /mnt/c/work/run.py afterwards, then check the output.";
+        let cut = cut_sentence(code, 90);
+        assert!(!cut.ends_with("System.") && !cut.ends_with("System.IO."), "{cut}");
+        assert!(cut.ends_with('…'), "{cut}");
         assert!(cut_sentence("日本語の規則です。これは二つ目の文です。これは三つ目の文です。", 12).ends_with('。'));
     }
 
