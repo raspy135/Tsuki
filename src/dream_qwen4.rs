@@ -1153,7 +1153,9 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     let w_tmp_elems = (h * inter).max(engine.cfg.num_experts * h).max(h * 4096);
     let d_w_tmp = b.alloc_device(w_tmp_elems * 4)?;
     let d_moe_gu = b.alloc_device(relay_chunk * 8 * 2 * inter * 4)?;
-    let d_moe_align = b.alloc_device(relay_chunk * 8 * 8 * 4)?;
+    // `[rows * 8 pairs, TSUKI_ALIGN_STRIDE = 16]` f32: the MoE VJP kernels index 16 floats per pair.
+    // (This was sized for 8 per pair, so chunks above 128 rows wrote up to 64 KiB past the end.)
+    let d_moe_align = b.alloc_device(relay_chunk * 8 * 16 * 4)?;
     let d_moe_gx_pair = b.alloc_device(relay_chunk * 8 * h * 4)?;
     let neg_logits_host = vec![-20.0f32; relay_chunk * engine.cfg.num_experts];
     let d_moe_neg_logits = alloc_upload_f32(b, &neg_logits_host, stream)?;
