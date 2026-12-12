@@ -7,7 +7,7 @@ This starter kit lets anyone build **SmallTide + Tsuki** standalone and run a co
 1. **Health Check**: Verifies your live SmallTide server (`http://127.0.0.1:8001` by default) is up and resets it to clean **Base weights** via `POST /v1/overlay/reload`.
 2. **A — Baseline Eval (`before_eval.jsonl`)**: Runs `tsuki collect` on held-out unseen coding & tool-calling tasks (`tasks/scale100_test.jsonl`, default `16` tasks × `G=4` = `64` completions; pass `--full` for all `48` tasks).
 3. **Collect Night 1 Rollouts (`train_rollouts.jsonl`)**: Runs `tsuki collect` on disjoint training tasks (`tasks/scale100_train.jsonl`, default `16` tasks × `G=4` = `64` completions; pass `--full` for all `95` tasks) and scores them deterministically in pure Rust (`code_sandbox` + `tool_schema`).
-4. **Dream (`overlay.safetensors`)**: Runs a single-pass full-40L Method-B Woodbury update (`tsuki dream`), printing exact **extra VRAM (`+242–274 MiB`)**, wall time, and Canary `live_KL` safety check.
+4. **Dream (`overlay.safetensors`)**: Runs a single-pass full-40L Method-B Woodbury update (`tsuki dream`), printing exact **extra VRAM (`+272–386 MiB`)**, wall time, and Canary `live_KL` safety check.
 5. **Hot-Reload (`~1.1 s`, 0 downtime)**: Loads the freshly trained `~8 MB` overlay straight onto your running SmallTide server via `POST /v1/overlay/reload`.
 6. **B — After-1-Night Eval (`after_eval.jsonl`)**: Evaluates the exact same held-out tasks with the exact same RNG seed.
 7. **Paired Statistical A/B Report**: Runs `tsuki compare --a before_eval.jsonl --b after_eval.jsonl` to report Before vs. After pass rate, **paired task-bootstrap 95% CI**, Wins/Losses, and exact sign-test `p`-value.
@@ -43,12 +43,10 @@ chmod +x install.sh && ./install.sh --no-schedule --no-env-patch
 
 ```bash
 cd ../smalltide
-# `tsuki serve` is the SmallTide server plus the endpoint that lets the dream run inside it
-# (same .env presets as `smalltide-cli serve`; run it from the SmallTide folder).
 # Linux / DGX Spark example:
-../tsuki/target/release/tsuki serve .env.qwen4.dgx-spark
+./target/release/smalltide-cli serve .env.qwen4.dgx-spark
 # Windows example:
-# ..\tsuki\target\release\tsuki.exe serve .env.qwen4.rtx-pro-6000
+# .\target\release\smalltide-cli.exe serve .env.qwen4.rtx-pro-6000
 ```
 
 ---
@@ -103,4 +101,4 @@ All task files are included directly in this repository — zero external downlo
 | `tasks/specialist_train.jsonl` / `specialist_test32.jsonl` | `24` / `32` | Compact specialist coding & tool-use train/test split |
 | `tasks/scale100_train.jsonl` / `scale100_test.jsonl` | `95` / `48` | Full published Code + Tool-Schema RLVR train/unseen-test benchmark |
 
-> **Low-VRAM GPUs (16–24 GB):** with the server started by `tsuki serve`, the dream runs inside it on the model that is already loaded (`+242–274 MiB`, no second copy), so nothing has to be stopped. If the server was started with plain `smalltide-cli serve`, the dream loads its own copy of the model: stop SmallTide after Step 3 (`tsuki collect`), run `tsuki dream`, and restart SmallTide with `--overlay runs/try_1night/overlay.safetensors` before Step 6.
+> **Low-VRAM GPUs (16–24 GB):** nothing has to be done by hand. When the GPU cannot hold the dream next to the server, `tsuki dream` stops the SmallTide server, dreams alone on the GPU, and starts the server again with the same command line before the script continues. Plan for 32 GB of system RAM or more: the experts that do not fit in VRAM are streamed from RAM.

@@ -633,7 +633,7 @@ fn eval_qwen4_candidate(
         } else {
             None
         };
-        let cap = engine.prefill_for_dream(
+        let cap = vram_aware(engine).prefill_for_dream(
             &can.ids,
             can.p_len - 1,
             can.ids.len() - 1,
@@ -671,7 +671,7 @@ fn eval_qwen4_candidate(
     let mut total_gain = 0.0f64;
     for (ci, seq) in cal_seqs.iter().enumerate() {
         let replay = if use_frozen_routes { cal_routes[ci].as_ref() } else { None };
-        let cap = engine.prefill_for_dream(
+        let cap = vram_aware(engine).prefill_for_dream(
             &seq.ids,
             seq.p_len - 1,
             seq.ids.len() - 1,
@@ -733,6 +733,17 @@ fn eval_qwen4_candidate(
     Ok((avg_gain, can_kl_full, can_kl_tok1, flip_frac))
 }
 
+/// Called before every sequence the dream runs through the model: lets SmallTide yield
+/// VRAM-resident experts (they stream from RAM / NVMe instead) when the OS reports this process
+/// over its VRAM budget, e.g. because another program started using the GPU. Without it Windows
+/// would silently move the excess into shared system RAM. Checked at most once a second.
+fn vram_aware(engine: &mut Qwen4Engine<CudaBackend>) -> &mut Qwen4Engine<CudaBackend> {
+    if let Err(e) = engine.maybe_adapt_vram_pressure(false) {
+        eprintln!("[qwen4-dream] WARNING: VRAM-pressure check failed: {e}");
+    }
+    engine
+}
+
 /// Main entry point for **Qwen4-35B-A3B** Full-40L Method-B Dreaming RL & OPSD v2.
 pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let t_total = Instant::now();
@@ -761,10 +772,58 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     ecfg.max_seq = args.max_seq_len + 64;
     ecfg.kv_pool_tokens = args.max_seq_len + 64;
     ecfg.kv_initial_tokens = args.max_seq_len + 64;
-    ecfg.prefill_chunk = 256;
-    ecfg.dense_precision = DensePrecision::Bf16;
-    ecfg.lm_head_precision = DensePrecision::Bf16;
-    ecfg.pager.vram_headroom_mb = 2048;
+    // Fit the engine to the VRAM this process may use: all of the free VRAM, or `--vram-limit-mb`
+    // for the whole process (what it already holds, i.e. the CUDA context, comes off the limit).
+    const MIB: usize = 1024 * 1024;
+    let dev = backend.device_info()?;
+    let free_now = dev.free_vram_bytes;
+    // What the OS lets this process keep resident (Windows: the WDDM budget minus what other
+    // programs hold). Going over it does not fail on Windows, it spills into shared system RAM.
+    let os_avail = if budget_b0 > 0 { free_now.min(budget_b0.saturating_sub(used_b0) as usize) } else { free_now };
+    let avail = if args.vram_limit_mb > 0 {
+        os_avail.min((args.vram_limit_mb * MIB).saturating_sub((used_b0 as usize).max(256 * MIB)))
+    } else {
+        os_avail
+    };
+    // SmallTide yields VRAM-resident experts when the process comes within this distance of its VRAM
+    // budget (2.2% of the card). The plan stays clear of it, and the dream checks it between sequences.
+    let card_mib = if args.vram_limit_mb > 0 { args.vram_limit_mb } else { dev.total_vram_bytes / MIB };
+    let pressure_trigger_mib = (card_mib * 22 / 1000).clamp(256, 2048);
+    if args.vram_limit_mb > 0 {
+        for (k, v) in [
+            ("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB", args.vram_limit_mb),
+            ("SMALLTIDE_VRAM_PRESSURE_TRIGGER_MIB", pressure_trigger_mib),
+        ] {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v.to_string());
+            }
+        }
+    }
+    let chunk = if args.chunk > 0 { args.chunk.clamp(64, 4096) } else { 1024 };
+    // BF16 dense (4.34 GiB) + every expert (16.91 GiB) + the dream's own buffers need about 23 GiB.
+    let dense_fp8 = match args.dense.trim().to_ascii_lowercase().as_str() {
+        "fp8" => true,
+        "bf16" => false,
+        "" | "auto" => avail < 23 * 1024 * MIB,
+        other => return Err(format!("--dense: expected auto, fp8 or bf16 (got {other:?})").into()),
+    };
+    // VRAM kept free of experts for what is allocated after them: the dream's own buffers
+    // (measured: ~270 MiB at 256 rows, ~490 MiB at 1024, ~600 MiB at 2048), a small margin, and the
+    // distance to the budget that SmallTide's VRAM-pressure check wants to keep.
+    let headroom_mb = 200 + chunk * 28 / 100 + 128 + pressure_trigger_mib;
+    eprintln!(
+        "[qwen4-dream] VRAM plan: {:.2} GiB usable{} | dense {} | chunk {} rows | {} MiB kept for dream buffers",
+        avail as f64 / 1073741824.0,
+        if args.vram_limit_mb > 0 { format!(" (--vram-limit-mb {})", args.vram_limit_mb) } else { String::new() },
+        if dense_fp8 { "FP8" } else { "BF16" },
+        chunk,
+        headroom_mb
+    );
+    ecfg.prefill_chunk = chunk;
+    let dense_precision = if dense_fp8 { DensePrecision::Fp8 } else { DensePrecision::Bf16 };
+    ecfg.dense_precision = dense_precision;
+    ecfg.lm_head_precision = dense_precision;
+    ecfg.pager.vram_headroom_mb = headroom_mb + (free_now - avail) / MIB;
     ecfg.pager.rescue_mode = Qwen4RescueMode::Exact;
     ecfg.pager.priors_update = false;
     if args.expert_vram_mb > 0 {
@@ -772,6 +831,21 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     }
     if args.expert_ram_mb > 0 {
         ecfg.pager.ram_budget_mb = args.expert_ram_mb;
+    } else {
+        // Experts that do not fit in VRAM are far faster from pinned RAM than from NVMe, and once
+        // the RAM tier holds every expert (16.9 GiB for Qwen4-35B) the pager swaps them in place
+        // instead of going through the small rescue ring: measured about 9x faster on a 10 GB budget.
+        // Let the RAM tier take what the machine can spare: up to 60% of the RAM, leaving 4 GiB of
+        // what is free now (never less than the engine default). The pager uses only what it needs.
+        let (ram_total, ram_free) = smalltide_cli::auto_profile::query_system_ram();
+        let spare_mb = ((ram_total / 10 * 6).min(ram_free.saturating_sub(4 << 30)) / MIB as u64) as usize;
+        ecfg.pager.ram_budget_mb = ecfg.pager.ram_budget_mb.max(spare_mb);
+        eprintln!(
+            "[qwen4-dream] RAM tier for experts outside VRAM: up to {:.1} GiB ({:.0} GiB RAM, {:.0} GiB free)",
+            ecfg.pager.ram_budget_mb as f64 / 1024.0,
+            ram_total as f64 / 1073741824.0,
+            ram_free as f64 / 1073741824.0
+        );
     }
 
     let mut engine = Qwen4Engine::load(backend.clone(), ecfg)?;
@@ -785,11 +859,6 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         engine.cfg.vocab_size,
         vram_after_engine as f64 / 1073741824.0,
     );
-    eprintln!(
-        "[qwen4-dream] NOTE: standalone dream holds its OWN copy of the model ({:.2} GiB above). To dream on a running server's weights and expert pool instead (no second copy), start the server with `tsuki serve` and pass `--server <url>`.",
-        vram_after_engine as f64 / 1073741824.0,
-    );
-
     run_dream_qwen4_core(args, &mut engine, &backend, t_total, false).map(|_| ())
 }
 
@@ -1367,8 +1436,9 @@ fn run_dream_qwen4_core(
 
     // Allocate compact reusable GPU scratch (`O(1)` VRAM!)
     let usc = engine.alloc_dream_unembed_scratch(128)?;
-    let eval_chunk = 256usize.min(engine.sc.max_rows);
-    let relay_chunk = args.relay_chunk.clamp(16, 256);
+    // Standalone: the engine was loaded with the dream's own chunk size. Hosted: at most 256 rows.
+    let eval_chunk = if hosted { 256 } else { engine.prefill_chunk }.min(engine.prefill_chunk).min(engine.sc.max_rows);
+    let relay_chunk = if args.relay_chunk == 0 { eval_chunk } else { args.relay_chunk }.clamp(16, eval_chunk.max(16));
     let sketch_chunk = eval_chunk;
     let b = &*backend;
     let d_x_buf = b.alloc_device(sketch_chunk * 4096 * 4)?;
@@ -1569,7 +1639,7 @@ fn run_dream_qwen4_core(
             }
         }
         let mut rtr = Qwen4RouteTrace::new(n_layers, can.ids.len());
-        let cap = engine.prefill_for_dream(
+        let cap = vram_aware(engine).prefill_for_dream(
             &can.ids,
             can.p_len - 1,
             can.ids.len() - 1,
@@ -1657,7 +1727,7 @@ fn run_dream_qwen4_core(
         if let Some(v) = ctx.value.as_ref() {
             fill_g_rand(&mut rng_v, nr * n_q, k_sk_q, v.d_g_rand)?;
         }
-        let cap = engine.prefill_for_dream(
+        let cap = vram_aware(engine).prefill_for_dream(
             &seq.ids,
             seq.p_len - 1,
             seq.ids.len() - 1,
@@ -1716,7 +1786,7 @@ fn run_dream_qwen4_core(
 
         if seq.is_opsd {
             // Forward pass with clean Hindsight Teacher prompt on the exact same response tokens!
-            let t_cap = engine.prefill_for_dream(
+            let t_cap = vram_aware(engine).prefill_for_dream(
                 &seq.teacher_ids,
                 seq.teacher_p_len - 1,
                 seq.teacher_ids.len() - 1,
@@ -2102,7 +2172,7 @@ fn run_dream_qwen4_core(
             let targets_tok = &seq.ids[seq.p_len..];
 
             // Compute EXACT RLVR `dh_top` (`d/dH sum_t logp(target_t)`) regardless of whether seq is OPSD or RLVR!
-            let cap_base = engine.prefill_for_dream(
+            let cap_base = vram_aware(engine).prefill_for_dream(
                 &seq.ids,
                 seq.p_len - 1,
                 seq.ids.len() - 1,
@@ -2143,7 +2213,7 @@ fn run_dream_qwen4_core(
             ctx.seq_row_sqrt_w = vec![1.0f32; nr];
             ctx.seq_row_weights = vec![1.0f32; nr];
             let mut base_rt = Qwen4RouteTrace::new(n_layers, seq.ids.len());
-            let _ = engine.prefill_for_dream(
+            let _ = vram_aware(engine).prefill_for_dream(
                 &seq.ids,
                 seq.p_len - 1,
                 seq.ids.len() - 1,
@@ -2172,7 +2242,7 @@ fn run_dream_qwen4_core(
                     // Probe 1: unit direction along g_pred -> exact <g_true, g_pred / ||g_pred||>
                     let mut u_dir: Vec<f32> = g_pred.iter().map(|&v| v / (g_norm as f32)).collect();
                     upload_f32(b, d_delta, &u_dir, stream)?;
-                    let cap_p = engine.prefill_for_dream(
+                    let cap_p = vram_aware(engine).prefill_for_dream(
                         &seq.ids,
                         seq.p_len - 1,
                         seq.ids.len() - 1,
@@ -2185,7 +2255,7 @@ fn run_dream_qwen4_core(
                         Some(relay_chunk),
                     )?;
                     let lp_p = engine.dream_unembed_top64(&usc, &cap_p.final_mixed, targets_tok, false)?.logps;
-                    let cap_m = engine.prefill_for_dream(
+                    let cap_m = vram_aware(engine).prefill_for_dream(
                         &seq.ids,
                         seq.p_len - 1,
                         seq.ids.len() - 1,
@@ -2220,7 +2290,7 @@ fn run_dream_qwen4_core(
                             *x *= mul;
                         }
                         upload_f32(b, d_delta, &u_dir, stream)?;
-                        let cp = engine.prefill_for_dream(
+                        let cp = vram_aware(engine).prefill_for_dream(
                             &seq.ids,
                             seq.p_len - 1,
                             seq.ids.len() - 1,
@@ -2233,7 +2303,7 @@ fn run_dream_qwen4_core(
                             Some(relay_chunk),
                         )?;
                         let lpp = engine.dream_unembed_top64(&usc, &cp.final_mixed, targets_tok, false)?.logps;
-                        let cm = engine.prefill_for_dream(
+                        let cm = vram_aware(engine).prefill_for_dream(
                             &seq.ids,
                             seq.p_len - 1,
                             seq.ids.len() - 1,
@@ -2331,7 +2401,7 @@ fn run_dream_qwen4_core(
         ctx.seq_row_weights = (0..nr)
             .map(|i| seq.token_advs[i] * ctx.seq_row_sqrt_w[i])
             .collect();
-        let _ = engine.prefill_for_dream(
+        let _ = vram_aware(engine).prefill_for_dream(
             &seq.ids,
             seq.p_len - 1,
             seq.ids.len() - 1,
@@ -2459,7 +2529,7 @@ fn run_dream_qwen4_core(
                 let seq_norm = 1.0f32 / (nr.max(1) as f32);
                 ctx.seq_row_sqrt_w = (0..nr).map(|i| (seq.weights[i].max(0.0) * seq_norm).sqrt()).collect();
                 ctx.seq_row_weights = Vec::new();
-                let _ = engine.prefill_for_dream(
+                let _ = vram_aware(engine).prefill_for_dream(
                     &seq.ids,
                     seq.p_len - 1,
                     seq.ids.len() - 1,
@@ -2677,7 +2747,7 @@ fn run_dream_qwen4_core(
                             v.capture_block_out = Some(l);
                             v.cap_block_out.clear();
                         }
-                        let _ = engine.prefill_for_dream(
+                        let _ = vram_aware(engine).prefill_for_dream(
                             &seq.ids,
                             seq.p_len - 1,
                             seq.ids.len() - 1,
@@ -2982,7 +3052,7 @@ fn run_dream_qwen4_core(
     if use_frozen_s3 {
         for seq in &cal_seqs {
             let mut rtr = Qwen4RouteTrace::new(n_layers, seq.ids.len());
-            let _ = engine.prefill_for_dream(
+            let _ = vram_aware(engine).prefill_for_dream(
                 &seq.ids,
                 seq.p_len - 1,
                 seq.ids.len() - 1,

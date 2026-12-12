@@ -62,7 +62,7 @@ echo "============================================================"
 echo ""
 echo "[1/6] Checking SmallTide server & resetting to Base weights..."
 curl -fsS --max-time 10 "$BASE_URL/v1/models" >/dev/null || {
-  echo "Error: Could not reach SmallTide at $BASE_URL. Start it first with: tsuki serve <env file>" >&2
+  echo "Error: Could not reach SmallTide at $BASE_URL. Start it first with: smalltide-cli serve <env file>" >&2
   exit 1
 }
 curl -fsS --max-time 60 -X POST "$BASE_URL/v1/overlay/reload" \
@@ -85,8 +85,8 @@ echo "[3/6] Collecting Night 1 training rollouts -> $TRAIN_ROLLOUTS"
 
 echo ""
 echo "[4/6] Running 1-Pass Method-B Woodbury Dream -> $OVERLAY_PATH"
-# If the server at $BASE_URL was started with `tsuki serve`, the dream runs inside it on the
-# model that is already loaded (no second copy). Otherwise it loads its own copy of the model.
+# The dream loads the model in its own process. If the GPU cannot hold it next to the server at
+# $BASE_URL, tsuki stops that SmallTide server for the dream and starts it again afterwards.
 TSUKI_SERVER="$BASE_URL" "$TSUKI_BIN" dream \
   --model-dir "$MODEL_DIR_ABS" \
   --rollouts "$TRAIN_ROLLOUTS" \

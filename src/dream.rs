@@ -110,11 +110,29 @@ pub struct DreamArgs {
     pub expert_vram_mb: usize,
     /// Qwen4 only: Tier-1 RAM budget for experts (MiB) when the pool is capped. `0` = engine default.
     pub expert_ram_mb: usize,
+    /// Qwen4 standalone: keep the whole dream process within this much VRAM (MiB). The expert pool
+    /// is sized to fit and the experts that do not fit stream from RAM / NVMe. `0` = the free VRAM.
+    #[serde(default)]
+    pub vram_limit_mb: usize,
+    /// Qwen4 standalone: rows per forward / backward chunk. `0` = auto (1024). Larger chunks fetch
+    /// paged experts less often per token; each step of 256 rows costs about 0.2 GiB of VRAM.
+    #[serde(default)]
+    pub chunk: usize,
+    /// Qwen4 standalone: precision of the dense weights and the LM head while dreaming: `auto`
+    /// (BF16 when the whole model fits in VRAM that way, else FP8), `fp8` or `bf16`.
+    #[serde(default)]
+    pub dense: String,
     /// (Qwen4) Where to dream: `None`/`"auto"` = on a running `tsuki serve` server at the default
     /// URL if it serves this model (no second model copy), else standalone; a URL = that server;
     /// `"none"` = always standalone (own engine in this process).
     #[serde(default)]
     pub server: Option<String>,
+    /// (Qwen4 standalone) What to do with a model server that is running on this machine when the
+    /// dream starts: `""`/`"auto"` = stop a SmallTide server when the GPU cannot hold the dream next
+    /// to it and start it again afterwards; `"stop"` = always stop and restart whatever serves
+    /// there; `"keep"` = never touch it.
+    #[serde(default)]
+    pub server_policy: String,
 }
 
 struct PreparedSeq {
@@ -2001,7 +2019,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     // =========================================================================
     if args.relay_check > 0 {
         let t_chk = Instant::now();
-        let rc = args.relay_chunk.clamp(64, max_chunk);
+        let rc = if args.relay_chunk == 0 { 256 } else { args.relay_chunk }.clamp(64, max_chunk);
         smalltide_model_inkling2::engine::set_prefill_chunk(rc);
         let mut rl = engine.alloc_dream_relay(rc, 1, max_seq_rows, false, false)?;
         let layers: Vec<usize> = if args.relay_check_layers.is_empty() {
@@ -2268,7 +2286,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     // Method-B relay: per-layer targets instead of the raw Coda pullback (see `--relay`).
     let (mut relay_secs, mut relay_pairs, mut relay_skipped, mut relay_bytes) = (0.0f64, 0u64, 0u64, 0usize);
-    let relay_rows = args.relay_chunk.clamp(64, max_chunk);
+    let relay_rows = if args.relay_chunk == 0 { 256 } else { args.relay_chunk }.clamp(64, max_chunk);
     if relay_on {
         let rank_max = q_bases_host.iter().map(|q| q.1).max().unwrap_or(q_work_rank);
         let rl = engine.alloc_dream_relay(relay_rows, rank_max, max_seq_rows, true, relay_mode == "upstream")?;

@@ -7,11 +7,30 @@
 
 <p align="center"><strong>Serves by day. Learns by night.</strong></p>
 
-**Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+242–274 MiB` extra VRAM ($O(1)$ in dataset token count)**, **zero Python/PyTorch**, and **0% serving slowdown**.
+**Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+242–386 MiB` extra VRAM on top of the model ($O(1)$ in dataset token count)**, **zero Python/PyTorch**, and **0% serving slowdown**.
 
-> Benchmarked on **96 GB workstation GPUs (RTX PRO 6000)** and **128 GB unified-memory DGX Spark GB10** — with only `+242–274 MiB` extra dream VRAM, Qwen4-35B-A3B full 40-layer continual RL runs **inside the live SmallTide server, on the model that is already loaded** (`tsuki serve`). On SmallTide's 16 GB profile the server process went `14.12 GiB → 14.16 GiB` across a dream (see [Sharing the model with the server](#sharing-the-model-with-the-server-tsuki-serve)).
+> Benchmarked on **96 GB workstation GPUs (RTX PRO 6000)** and **128 GB unified-memory DGX Spark GB10**. Qwen4-35B-A3B full 40-layer continual RL runs **on the same GPU that serves the model**: when the GPU cannot hold the dream next to the running SmallTide server, Tsuki stops the server for the dream and starts it again afterwards. With the dream limited to 15,000 MiB of VRAM a complete dream peaked at `14.2 GiB`; limited to 9,200 MiB it peaked at `8.6 GiB` (see [Dreaming on the Same GPU as the Server](#dreaming-on-the-same-gpu-as-the-server)).
 
-> **Memory correction (December 2026).** Earlier versions of this README said a dream costs only `+242–274 MiB` next to a running SmallTide server. That figure was the dream's own statistics. Until this release `tsuki dream` also loaded a **second copy of the model** in its own process (up to `21.6 GiB` with every expert resident), so it did not fit next to a server on small GPUs. This is fixed: when the server is started with `tsuki serve`, the dream runs inside it and borrows its weights, expert pool and pager. A buffer-size bug that could overwrite `64 KiB` of neighbouring VRAM during a dream was fixed at the same time.
+> **Memory correction (December 2026).** Earlier versions of this README said a dream costs only `+242–274 MiB` next to a running SmallTide server. That figure was the dream's own buffers. `tsuki dream` also loads **its own copy of the model** (up to `21.6 GiB` with every expert in VRAM), so it did not fit next to a server on small GPUs. This is fixed: the dream now sizes itself to the VRAM it has (FP8 dense weights, experts beyond VRAM streamed from system RAM), and when the GPU cannot hold it next to the server, it stops the SmallTide server, dreams, and starts the server again. A buffer-size bug that could overwrite `64 KiB` of neighbouring VRAM during a dream was fixed at the same time.
+
+---
+
+## Supported Hardware
+
+**NVIDIA GPUs with 16 GB of VRAM or more. CUDA only.**
+
+| | |
+| :--- | :--- |
+| **GPU** | NVIDIA, `16 GB+` VRAM |
+| **Kernels built for** | RTX 50 series / RTX PRO Blackwell (`sm_120`), DGX Spark GB10 (`sm_121`), RTX 40 series (`sm_89`), RTX 30 series / RTX A-series (`sm_86`), A100 (`sm_80`) |
+| **OS** | Windows, Linux (x86_64 and ARM64) |
+| **Build** | Rust toolchain + NVIDIA CUDA Toolkit (`nvcc`) |
+| **Not supported** | AMD / ROCm GPUs, and NVIDIA cards below 16 GB |
+
+- **AMD:** SmallTide itself runs on AMD GPUs, but Tsuki's dream kernels exist only in SmallTide's CUDA backend, so `tsuki dream` needs an NVIDIA card.
+- **16 GB cards:** nothing special to set up. The GPU cannot hold the dream next to the server, so the dream stops the SmallTide server, runs alone and starts the server again. The experts that do not fit in VRAM are streamed from system RAM, which is fast when the RAM can hold all of them (`16.9 GiB`): plan for **32 GB of system RAM or more**.
+- **Below 16 GB:** not supported, and SmallTide's smallest Qwen4 serving profile is the 16 GB one. The dream itself is sized to the free VRAM, and with the dream limited to 9,200 MiB it completed (see the measurements below), so a 10–12 GB card may work for dreaming.
+- **What has actually been run:** RTX PRO 6000 (96 GB) and DGX Spark GB10. The small-VRAM figures were measured on the RTX PRO 6000 with the dream limited by `--vram-limit-mb`; a physical 16 GB card has not been tested yet.
 
 ---
 
@@ -19,8 +38,8 @@
 
 | | PyTorch LoRA / GRPO | **SmallTide × Tsuki (Pure Rust)** |
 | :--- | :--- | :--- |
-| **Verified Hardware** | `48–80 GB+` (`41.61 GiB` peak on 30B; Qwen4-35B BF16 weights alone `~70 GB`) | **96 GB GPU & 128 GB DGX Spark** (dream shares the server's model: `+242–274 MiB`; SmallTide 16 GB profile measured at `14.2 GiB` total, ~4× slower than all-resident) |
-| **Extra Training VRAM** | **`+12.84 GiB`** (`41.61 GiB` peak, measured 30B PyTorch LoRA GRPO w/ grad ckpt) | **`+242–274 MiB`** (Qwen4-35B-A3B on top of the model the server already holds, $O(1)$ in tokens; `+610 MiB` on 30B Inkling-2-Mini) |
+| **Verified Hardware** | `48–80 GB+` (`41.61 GiB` peak on 30B; Qwen4-35B BF16 weights alone `~70 GB`) | **96 GB GPU & 128 GB DGX Spark** (a complete dream limited to 15,000 MiB of VRAM peaked at `14.2 GiB`; limited to 9,200 MiB, `8.6 GiB`) |
+| **Extra Training VRAM** | **`+12.84 GiB`** (`41.61 GiB` peak, measured 30B PyTorch LoRA GRPO w/ grad ckpt) | **`+242–274 MiB`** (Qwen4-35B-A3B dream buffers on top of the model, $O(1)$ in tokens; `+386 MiB` with the default 1024-row chunks; `+610 MiB` on 30B Inkling-2-Mini) |
 | **Compute Scaling** | $O(T^2)$ attention backprop × multi-epoch | **$O(1)$ per-token Method-B VJP · 1-pass closed-form** |
 | **Runtime Stack** | Python + PyTorch + CUDA venv | **Single native Rust binary (zero Python)** |
 | **Serving Overhead** | Runtime LoRA adapter matmul cost | **`0%` (direct BF16/FP8 merge at startup)** |
@@ -28,23 +47,35 @@
 
 ---
 
-## Sharing the Model with the Server (`tsuki serve`)
+## Dreaming on the Same GPU as the Server
 
-`tsuki serve <env file>` is the SmallTide server (same `.env` presets, same endpoints) plus one extra endpoint that lets `tsuki dream` run **inside the server process**. The dream then uses the dense weights, the expert pool and the TideLM pager the server already has, so no second copy of the model is loaded and cold experts are streamed from RAM/NVMe by SmallTide itself.
+A dream runs in its own process and loads the model itself. `tsuki dream` and the nightly `tsuki sleep` fit that to the GPU they run on:
 
-| | All experts in VRAM (96 GB profile) | SmallTide 16 GB profile (`10.16 GiB` experts in VRAM, `6 GiB` in RAM, rest on NVMe) |
+1. **Room next to the server?** If the free VRAM holds the whole model (about `21 GiB`), the server keeps running and the dream runs beside it.
+2. **If not, the server makes way.** A SmallTide server on this machine is stopped, the dream runs alone on the GPU, and the server is started again with the command line it was running with. Chat is unavailable for those minutes; `tsuki sleep` only starts when the waking logs have been idle.
+3. **The dream sizes itself to the VRAM it gets.** Dense weights load as FP8 (`2.18 GiB` instead of `4.34 GiB`), and the experts that do not fit in VRAM are streamed from system RAM by SmallTide's TideLM pager. On Windows the plan follows the VRAM budget the OS reports, and the dream gives up VRAM-resident experts instead of spilling into shared memory when another program takes VRAM.
+
+| Complete dream, 12 sequences (14K context / 2.4K response tokens) | Limited to 15,000 MiB | Limited to 9,200 MiB |
 | :--- | :--- | :--- |
-| Second copy of the model | none | none |
-| Extra VRAM during the dream | `+272 MiB` | `+272–274 MiB` |
-| Server process VRAM, before → after | `23.30 → 23.40 GiB` | `14.12 → 14.16 GiB` |
-| Dream time (54 sequences, 44K response tokens) | `365 s` | `1446–1933 s` |
-| Result (`tau` / live gain / live KL) | `1.25` / `+0.0201` / `0.0023` | `1.25` / `+0.0196` / `0.0022` |
-| Night 2 stacked on Night 1, then `0.9 s` hot reload | — | verified |
+| Peak VRAM while dreaming (GPU-wide increase) | `14,553 MiB` | `8,834 MiB` |
+| Experts resident in VRAM | `61%` | `28%` |
+| Dream time | `85 s` | `137 s` |
+| Result (`tau` / live gain) | `1.0` / `+0.0317` | `1.0` / `+0.0314` |
+| Server stopped → dream → server answering again | verified (answering `12 s` after the dream) | — |
 
-- Measured on an RTX PRO 6000 with the server limited by SmallTide's published 16 GB profile; it has not yet been run on a physical 16 GB card.
-- On the 16 GB profile a dream is about **4–5× slower** than with every expert in VRAM: a dream is a prefill-style workload, each 256-token chunk routes to most experts of a layer, and the ones outside VRAM are fetched (exactly, none skipped) for every chunk.
-- While a dream runs, the server holds chat requests and answers them when the dream ends.
-- **Standalone mode** (`tsuki dream --server none`, or a server that was not started with `tsuki serve`): the dream loads its own copy of the model (BF16 dense `4.34 GiB` + experts, `14.8 GiB` with the 16 GB profile's expert budget via `--expert-vram-mb 10400 --expert-ram-mb 6144`, up to `21.6 GiB` with every expert resident). On a GPU that cannot hold both, stop the server first.
+- Measured on an RTX PRO 6000 with the dream limited by `--vram-limit-mb` on a small rollout set; it has not yet been run on a physical 16 GB or 10 GB card.
+- **System RAM matters.** The fast path keeps every expert (`16.9 GiB`) in pinned system RAM and swaps them into VRAM in place. Tsuki uses up to 60% of the RAM for this and always leaves 4 GiB free. With less RAM the rest is read from NVMe: on the 9,200 MiB run the first two stages took `201 s` instead of `23 s`.
+- **Restart.** The server is found by its port (`--server <url>`, `TSUKI_SERVER`, default `http://127.0.0.1:8001`; `tsuki sleep` uses `--base-url`) and started again with the same command line, in its own console window on Windows. If it does not answer within 10 minutes, Tsuki prints the command to start it by hand. Stop-and-restart has been run on Windows; the Linux code path has not been run yet.
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `--vram-limit-mb <N>` | free VRAM | Keep the whole dream process within `N` MiB of VRAM. |
+| `--chunk <N>` | `1024` | Rows per forward / backward chunk. `256` lowers the dream buffers from `+386 MiB` to `+272 MiB` and is slower on small GPUs. |
+| `--dense <auto\|fp8\|bf16>` | `auto` | Dense-weight precision while dreaming: BF16 when the whole model fits in VRAM that way, else FP8. |
+| `--expert-ram-mb <N>` | up to 60% of RAM | System RAM for the experts outside VRAM. |
+| `--keep-server` | off | Never stop the server (the dream then has to fit beside it). |
+| `--stop-server` | off | Always stop and restart whatever serves at the server URL, also when it is not SmallTide. |
+| `--server none` | — | Do not look at any server. |
 
 ---
 
@@ -142,7 +173,7 @@ chmod +x examples/try_1night/run_1night_ab.sh
 .\examples\try_1night\run_1night_ab.ps1 -ModelDir ..\smalltide\models\Qwen4-35B-A3B-NVFP4 -Full
 ```
 
-It automatically runs: **Base Held-Out Eval (A)** → **Night 1 Rollouts (`tsuki collect`)** → **1-Pass Method-B Dream (`tsuki dream`, `+242–274 MiB` VRAM)** → **1.1 s Hot-Reload** → **After-1-Night Eval (B)** → **Paired Bootstrap 95% CI & Sign Test (`tsuki compare`)**.  
+It automatically runs: **Base Held-Out Eval (A)** → **Night 1 Rollouts (`tsuki collect`)** → **1-Pass Method-B Dream (`tsuki dream`, `+272–386 MiB` on top of the model)** → **1.1 s Hot-Reload** → **After-1-Night Eval (B)** → **Paired Bootstrap 95% CI & Sign Test (`tsuki compare`)**.  
 See **[examples/try_1night/README.md](examples/try_1night/README.md)** for standalone SmallTide + Tsuki build instructions and **[docs/DESIGN.md](docs/DESIGN.md)** for the full architecture & mathematical specification.
 
 ---
@@ -195,19 +226,16 @@ Optional flags:
 
 ### Step 2 — Start SmallTide with Automatic Overlay Loading
 
-Start the server with **`tsuki serve`** so that dreams can run inside it (it takes the same `.env` preset as `smalltide-cli serve`; run it from the SmallTide folder):
+Start the SmallTide server as you always do. The installer has already put `SMALLTIDE_OVERLAY` into your `.env` preset, so the server loads the latest promoted overlay by itself:
 ```powershell
 cd C:\path\to\smalltide
-..\tsuki\target\release\tsuki.exe serve .env.qwen4.rtx-pro-6000
-```
-Plain `smalltide-cli serve` still works, but then a dream has to load its own copy of the model (standalone mode):
-```powershell
 .\target\release\smalltide-cli.exe serve .env.qwen4.rtx-pro-6000
 ```
 Or pass `--overlay auto` (or an explicit path) on the CLI at any time:
 ```powershell
 .\target\release\smalltide-cli.exe serve .env.qwen4.rtx-pro-6000 --overlay auto
 ```
+
 At startup you will see:
 ```text
 [qwen4-overlay] Applied 50/50 LoRA deltas from ...\overlays\current\overlay.safetensors in 5603 ms
@@ -220,6 +248,26 @@ Overlays are merged directly into the weights before BF16 upload / FP8 row quant
 .\tsuki-proxy.cmd
 ```
 Point your agent/client at `http://127.0.0.1:8000` (which forwards cleanly to SmallTide on `:8001`). Add `#nolearn` to any message you want excluded; PII (emails, paths, API keys) is automatically redacted during distillation.
+
+The port and addresses are not fixed. Options given to `tsuki-proxy.cmd` replace its defaults:
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `--listen <host:port>` | `0.0.0.0:8000` | Where the proxy accepts requests. `0.0.0.0` means every network interface of this PC; `127.0.0.1` means this PC only. |
+| `--upstream <url>` | `http://127.0.0.1:8001` | The model server the requests are forwarded to. |
+| `--log-dir <dir>` | `data\waking_logs` | Where the daily conversation logs used for self-distillation are written. |
+| `--user-key <KEY=USER>` | none | Files the conversations of the client using API key `KEY` under `USER` (repeatable). |
+
+```powershell
+# This PC only, on port 9000:
+.\tsuki-proxy.cmd --listen 127.0.0.1:9000
+
+# A SmallTide server on another port:
+.\tsuki-proxy.cmd --upstream http://127.0.0.1:8002
+```
+
+- **The default is open to your local network.** With `0.0.0.0`, any machine that can reach this PC can use the model through the proxy, and those conversations are logged too. The proxy does not ask for a password: API keys only decide whose log a conversation goes into. Use `--listen 127.0.0.1:8000` unless other machines are meant to connect.
+- The proxy is the one part of Tsuki that runs on Python (`python -m tsuki proxy`, standard library only), so Python 3 has to be on `PATH`. Run `python -m tsuki proxy --help` for the full list of options.
 
 ---
 

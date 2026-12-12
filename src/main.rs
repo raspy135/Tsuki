@@ -11,6 +11,7 @@ mod probe_loop;
 mod pullback;
 mod scheduler;
 mod self_distill;
+mod server_ctl;
 mod store;
 mod verifiers;
 
@@ -24,36 +25,91 @@ use dream_qwen4::{is_qwen4_model_dir, run_dream_qwen4, run_dream_qwen4_hosted};
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8001";
 
 fn run_dream_auto(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
-    if is_qwen4_model_dir(&args.model_dir) {
-        // Dream on the running server's engine whenever one can host it: the server already holds the
-        // dense weights and the (paged) expert pool, so nothing has to be loaded a second time.
-        match args.server.as_deref().map(str::trim) {
-            Some(s) if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off") => {}
-            Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("auto") => {
-                // An explicit server must work: do not silently load a second model copy.
-                return dream_on_server(s, args);
-            }
-            _ => {
-                let url = std::env::var("TSUKI_SERVER")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-                match probe_dream_host(&url) {
-                    Some(server_model) if same_path(&server_model, &args.model_dir) => {
-                        return dream_on_server(&url, args);
-                    }
-                    Some(server_model) => eprintln!(
-                        "[tsuki] {url} can host dreams but serves another model ({}); dreaming standalone.",
-                        server_model.display()
-                    ),
-                    None => {}
-                }
-            }
-        }
-        run_dream_qwen4(args)
-    } else {
-        run_dream(args)
+    if !is_qwen4_model_dir(&args.model_dir) {
+        return run_dream(args);
     }
+    let server_arg = args.server.as_deref().map(str::trim).unwrap_or("");
+    if server_arg.eq_ignore_ascii_case("none") || server_arg.eq_ignore_ascii_case("off") {
+        // No server is looked at: dream in this process and leave everything else alone.
+        return run_dream_qwen4(args);
+    }
+    let explicit = !server_arg.is_empty() && !server_arg.eq_ignore_ascii_case("auto");
+    let url = if explicit {
+        server_arg.to_string()
+    } else {
+        std::env::var("TSUKI_SERVER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string())
+    };
+    // A server started with `tsuki serve` can run the dream on its own engine.
+    match probe_dream_host(&url) {
+        Some(server_model) if explicit || same_path(&server_model, &args.model_dir) => {
+            return dream_on_server(&url, args);
+        }
+        Some(server_model) => eprintln!(
+            "[tsuki] {url} can host dreams but serves another model ({}); dreaming standalone.",
+            server_model.display()
+        ),
+        None => {}
+    }
+    // Standalone: the dream loads the model in this process. If a server holds the GPU and there is
+    // no room next to it, the server makes way for the dream and is started again afterwards.
+    let stopped = stop_server_for_dream(&url, args)?;
+    let result = run_dream_qwen4(args);
+    if let Some(srv) = stopped {
+        if let Err(e) = server_ctl::restart_server(&srv, 600) {
+            eprintln!("[tsuki] WARNING: {e}");
+        }
+    }
+    result
+}
+
+/// Decides whether the model server at `url` has to stop for a standalone dream, and stops it.
+fn stop_server_for_dream(
+    url: &str,
+    args: &DreamArgs,
+) -> Result<Option<server_ctl::StoppedServer>, Box<dyn std::error::Error>> {
+    let policy = args.server_policy.trim().to_ascii_lowercase();
+    if policy == "keep" || !server_ctl::is_local(url) || !server_ctl::server_answers(url) {
+        return Ok(None);
+    }
+    let Some(found) = server_ctl::find_server(url) else {
+        return Ok(None);
+    };
+    let name = found.exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if policy != "stop" {
+        // The whole model (FP8 dense + every expert) plus the dream's buffers: about 21 GiB.
+        let free = {
+            use smalltide_core::ComputeBackend;
+            let b = smalltide_backend_cuda::CudaBackend::new(0)?;
+            b.device_info()?.free_vram_bytes
+        };
+        let mut need = 21usize << 30;
+        if args.vram_limit_mb > 0 {
+            need = need.min(args.vram_limit_mb << 20);
+        }
+        if free >= need {
+            eprintln!(
+                "[tsuki] The server at {url} keeps running: {:.1} GiB of VRAM is free, enough for the dream next to it.",
+                free as f64 / 1073741824.0
+            );
+            return Ok(None);
+        }
+        eprintln!(
+            "[tsuki] Only {:.1} GiB of VRAM is free next to the server at {url}: the dream needs the GPU to itself.",
+            free as f64 / 1073741824.0
+        );
+        if !name.contains("smalltide") {
+            eprintln!(
+                "[tsuki] The process serving there ({name}, pid {}) is not SmallTide, so it is left running. \
+                 Pass --stop-server to stop it for the dream and start it again afterwards, or stop it yourself.",
+                found.pid
+            );
+            return Ok(None);
+        }
+    }
+    Ok(server_ctl::stop_server(url)?)
 }
 
 fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -410,7 +466,7 @@ fn default_dream_args() -> DreamArgs {
         placebo_scale: 0.0,
         critic_kappa: 0.0,
         relay: "all".into(),
-        relay_chunk: 256,
+        relay_chunk: 0,
         relay_check: 0,
         relay_check_dirs: 32,
         relay_check_layers: Vec::new(),
@@ -420,7 +476,11 @@ fn default_dream_args() -> DreamArgs {
         value_check: 0,
         expert_vram_mb: 0,
         expert_ram_mb: 0,
+        vram_limit_mb: 0,
+        chunk: 0,
+        dense: "auto".into(),
         server: None,
+        server_policy: String::new(),
     }
 }
 
@@ -463,7 +523,8 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --export-placebo <F>    Also write <out>.placebo.safetensors at F x the step\n  \
                        --relay <MODE>          off|upstream|all: Stage 2B targets from the Method-B relay\n  \
                                                (per-layer dh) instead of the raw Coda pullback (default: all)\n  \
-                       --relay-chunk <N>       Prefill chunk / relay stash rows during Stage 2B (default: 256)\n  \
+                       --relay-chunk <N>       Backward (relay) chunk rows during Stage 2B (default: same as the\n  \
+                                               forward chunk; 256 on Inkling-2)\n  \
                        --relay-check <N>       Finite-difference check of the relay on N trajectories, then exit\n  \
                        --attn-value-targets    (Qwen4, experimental, default off) also update self_attn.v_proj of\n  \
                                                the 10 QSA layers: v_proj is solved first, o_proj on the residual\n  \
@@ -472,6 +533,16 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --expert-vram-mb <N>    (Qwen4) cap the VRAM-resident expert pool to N MiB; the rest streams\n  \
                                                from RAM / NVMe (default: 0 = auto-fit). Emulates a small-VRAM GPU\n  \
                        --expert-ram-mb <N>     (Qwen4) Tier-1 RAM budget for paged experts in MiB (default: engine default)\n  \
+                       --vram-limit-mb <N>     (Qwen4 standalone) keep the dream process within N MiB of VRAM: the expert\n  \
+                                               pool is sized to fit, the rest streams from RAM / NVMe (default: free VRAM)\n  \
+                       --chunk <N>             (Qwen4 standalone) rows per chunk (default: 1024). Larger = fewer expert\n  \
+                                               fetches per token on small GPUs, about +0.2 GiB VRAM per 256 rows\n  \
+                       --dense <auto|fp8|bf16> (Qwen4 standalone) dense-weight precision while dreaming (default: auto =\n  \
+                                               BF16 when the whole model fits in VRAM, else FP8, which is 2.2 GiB smaller)\n  \
+                       --stop-server           (Qwen4) always stop the model server on this machine for the dream and\n  \
+                                               start it again afterwards (default: only a SmallTide server, and only\n  \
+                                               when the GPU cannot hold the dream next to it)\n  \
+                       --keep-server           (Qwen4) never stop the model server\n  \
                        --server <URL|auto|none> (Qwen4) Dream on a running `tsuki serve` server's own engine\n  \
                                                (shared weights + expert pool + pager, ~0.25 GiB extra). auto (default):\n  \
                                                use TSUKI_SERVER or http://127.0.0.1:8001 if it serves this model,\n  \
@@ -517,7 +588,12 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--value-check" => args.value_check = next_arg(raw, &mut i, k).parse()?,
             "--expert-vram-mb" => args.expert_vram_mb = next_arg(raw, &mut i, k).parse()?,
             "--expert-ram-mb" => args.expert_ram_mb = next_arg(raw, &mut i, k).parse()?,
+            "--vram-limit-mb" => args.vram_limit_mb = next_arg(raw, &mut i, k).parse()?,
+            "--chunk" => args.chunk = next_arg(raw, &mut i, k).parse()?,
+            "--dense" => args.dense = next_arg(raw, &mut i, k),
             "--server" => args.server = Some(next_arg(raw, &mut i, k)),
+            "--stop-server" => args.server_policy = "stop".into(),
+            "--keep-server" => args.server_policy = "keep".into(),
             "--relay-check" => args.relay_check = next_arg(raw, &mut i, k).parse()?,
             "--relay-check-dirs" => args.relay_check_dirs = next_arg(raw, &mut i, k).parse()?,
             "--relay-check-layers" => {
@@ -734,8 +810,8 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             );
             return Ok(());
         }
-        if dream_args.server.is_none() && probe_dream_host(&collect_args.base_url).is_some() {
-            // The server we collect from can host the dream on its own engine: no second model copy.
+        if dream_args.server.is_none() {
+            // The server the night's data came from is the one that makes way for the dream.
             dream_args.server = Some(collect_args.base_url.clone());
         }
         run_dream_auto(&dream_args)?;
@@ -774,8 +850,8 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     run_collect(&collect_args)?;
-    if dream_args.server.is_none() && probe_dream_host(&collect_args.base_url).is_some() {
-        // The server we collect from can host the dream on its own engine: no second model copy.
+    if dream_args.server.is_none() {
+        // The server the night's data came from is the one that makes way for the dream.
         dream_args.server = Some(collect_args.base_url.clone());
     }
     run_dream_auto(&dream_args)?;
