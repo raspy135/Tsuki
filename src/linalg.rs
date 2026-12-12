@@ -420,3 +420,69 @@ pub fn svd_compress_woodbury(
 
     (a, b, r_out)
 }
+
+/// Inverse of a symmetric positive-definite matrix `a` (`[n, n]` row-major, f32 in / f32 out) via an
+/// f64 Cholesky factorization; the `n` triangular solves run on `threads` threads.
+/// Used once per QSA layer by `--attn-value-targets` for `(Wo Wo^T + lambda I)^-1` (`n = 2048`).
+pub fn spd_inverse(a: &[f32], n: usize, threads: usize) -> Vec<f32> {
+    // L (row-major lower) with A = L L^T
+    let mut l = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let (li, lj) = (&l[i * n..i * n + j], &l[j * n..j * n + j]);
+            let mut sum = a[i * n + j] as f64;
+            for p in 0..j {
+                sum -= li[p] * lj[p];
+            }
+            l[i * n + j] = if i == j { sum.max(1e-30).sqrt() } else { sum / l[j * n + j] };
+        }
+    }
+    // U = L^T row-major so the back substitution also walks contiguous rows.
+    let mut u = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            u[j * n + i] = l[i * n + j];
+        }
+    }
+    let mut inv = vec![0.0f32; n * n];
+    let threads = threads.clamp(1, n.max(1));
+    let cols_per = n.div_ceil(threads).max(1);
+    let (l_ref, u_ref) = (&l, &u);
+    std::thread::scope(|scope| {
+        // Each thread owns a block of columns of the inverse, written as rows (the inverse is symmetric).
+        for (ti, blk) in inv.chunks_mut(cols_per * n).enumerate() {
+            scope.spawn(move || {
+                let mut y = vec![0.0f64; n];
+                for (ci, out_row) in blk.chunks_mut(n).enumerate() {
+                    let col = ti * cols_per + ci;
+                    // Forward: L y = e_col (y[..col] = 0)
+                    for i in 0..n {
+                        if i < col {
+                            y[i] = 0.0;
+                            continue;
+                        }
+                        let li = &l_ref[i * n + col..i * n + i];
+                        let mut sum = if i == col { 1.0 } else { 0.0 };
+                        for (p, lv) in li.iter().enumerate() {
+                            sum -= lv * y[col + p];
+                        }
+                        y[i] = sum / l_ref[i * n + i];
+                    }
+                    // Backward: U x = y
+                    for i in (0..n).rev() {
+                        let ui = &u_ref[i * n + i + 1..(i + 1) * n];
+                        let mut sum = y[i];
+                        for (p, uv) in ui.iter().enumerate() {
+                            sum -= uv * y[i + 1 + p];
+                        }
+                        y[i] = sum / u_ref[i * n + i];
+                    }
+                    for i in 0..n {
+                        out_row[i] = y[i] as f32;
+                    }
+                }
+            });
+        }
+    });
+    inv
+}

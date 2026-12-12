@@ -40,7 +40,7 @@ Write-Host "`n[1/6] Checking SmallTide server & resetting to Base weights..." -F
 try {
     $null = Invoke-RestMethod -Uri "$BaseUrl/v1/models" -TimeoutSec 10
 } catch {
-    throw "Could not reach SmallTide at $BaseUrl. Start smalltide-cli serve first."
+    throw "Could not reach SmallTide at $BaseUrl. Start it first with: tsuki serve <env file>"
 }
 try {
     $null = Invoke-RestMethod -Method Post -Uri "$BaseUrl/v1/overlay/reload" `
@@ -63,7 +63,10 @@ Write-Host "`n[3/6] Collecting Night 1 training rollouts -> $TrainRollouts" -For
     --tasks $TrainTasks --out $TrainRollouts `
     -G $GroupSize --concurrency $Concurrency --max-tokens $MaxTokens --seed 1000 --limit $Limit
 
-# 4. Run 1-pass Method-B Woodbury Dream (+0.24-0.27 GiB O(1) VRAM)
+# 4. Run 1-pass Method-B Woodbury Dream.
+# If the server at $BaseUrl was started with `tsuki serve`, the dream runs inside it on the
+# model that is already loaded (no second copy). Otherwise it loads its own copy of the model.
+$env:TSUKI_SERVER = $BaseUrl
 Write-Host "`n[4/6] Running 1-Pass Method-B Woodbury Dream -> $OverlayPath" -ForegroundColor Yellow
 & $TsukiBin dream `
     --model-dir $ResolvedModelDir `

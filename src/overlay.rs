@@ -30,6 +30,8 @@ pub enum TargetRole {
     Router,
     Qwen4AttnOut,
     Qwen4SharedDown,
+    /// Experimental (`--attn-value-targets`): `self_attn.v_proj` of a Qwen4 QSA layer.
+    Qwen4AttnValue,
 }
 
 /// Applies `base_bf16 + scale * (B @ A)` returning a fresh BF16 byte buffer `[out_f * in_f * 2]`.

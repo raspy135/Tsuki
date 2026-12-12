@@ -9,7 +9,9 @@
 
 use crate::chat_template::encode_qwen4_prompt_and_full;
 use crate::dream::DreamArgs;
-use crate::linalg::{cholesky_solve, l2_norm, qr_reduced, solve_nnqp, svd_compress_woodbury, Rng};
+use crate::linalg::{
+    cholesky_solve, l2_norm, matmul_rm, qr_reduced, solve_nnqp, spd_inverse, svd_compress_woodbury, Rng,
+};
 use crate::overlay::{
     apply_lowrank_to_bf16, load_overlay_safetensors, save_overlay_safetensors,
     stack_with_prev_overlay, LowRankAdapter, TargetRole,
@@ -26,8 +28,8 @@ use smalltide_model_qwen4::config::Qwen4LayerKind;
 use smalltide_model_qwen4::packer::ShardedSafetensors;
 use smalltide_model_qwen4::dream_tap::{
     alloc_upload_f32, download_f32, upload_f32, Qwen4DreamInject, Qwen4DreamLora, Qwen4GpuStreamCtx,
-    Qwen4LayerStash, Qwen4LoraMat, Qwen4RouteTrace, Qwen4StreamOp, Qwen4TargetSlot,
-    QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_SHARED_DOWN,
+    Qwen4LayerStash, Qwen4LoraMat, Qwen4RouteTrace, Qwen4StreamOp, Qwen4TargetSlot, Qwen4ValueCtx,
+    Qwen4ValueTarget, QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_ATTN_VALUE, QWEN4_ROLE_SHARED_DOWN,
 };
 use smalltide_model_qwen4::engine::{Qwen4Engine, Qwen4EngineConfig};
 use smalltide_model_qwen4::pager::Qwen4RescueMode;
@@ -112,6 +114,9 @@ struct Q4LayerHostMeta {
     sh_bf16: Vec<u8>,
     attn_norm: f32,
     sh_norm: f32,
+    /// `self_attn.v_proj` key / Frobenius norm (QSA layers, only with `--attn-value-targets` or a prior `v_proj` overlay).
+    v_key: Option<String>,
+    v_norm: f32,
 }
 
 #[derive(Clone)]
@@ -129,6 +134,8 @@ struct Q4DepthBlock {
     name: &'static str,
     layers: Vec<usize>,
     probe_eps: f32,
+    /// `true`: the block scales the experimental `v_proj` adapters of `layers` (own Equal-KL share).
+    value: bool,
 }
 
 struct Q4Seq {
@@ -542,6 +549,7 @@ fn build_qwen4_lora_gpu(
 ) -> Result<Qwen4DreamLora, Box<dyn std::error::Error>> {
     let mut attn_out: Vec<Option<Qwen4LoraMat>> = vec![None; n_layers];
     let mut shared_down: Vec<Option<Qwen4LoraMat>> = vec![None; n_layers];
+    let mut attn_value: Vec<Option<Qwen4LoraMat>> = vec![None; n_layers];
     let mut max_rank = 1usize;
     let mut max_out = 2048usize;
     for ad in adapters {
@@ -560,6 +568,7 @@ fn build_qwen4_lora_gpu(
         match ad.role {
             TargetRole::Qwen4AttnOut => attn_out[ad.layer_idx] = Some(mat),
             TargetRole::Qwen4SharedDown => shared_down[ad.layer_idx] = Some(mat),
+            TargetRole::Qwen4AttnValue => attn_value[ad.layer_idx] = Some(mat),
             _ => {}
         }
     }
@@ -569,6 +578,8 @@ fn build_qwen4_lora_gpu(
         attn_out,
         shared_down,
         scales: vec![0.0f32; n_layers],
+        attn_value,
+        value_scales: vec![0.0f32; n_layers],
         d_tmp,
         d_b_t,
         max_rank,
@@ -584,6 +595,10 @@ fn free_qwen4_lora_gpu(b: &CudaBackend, lora: Qwen4DreamLora) {
         let _ = b.free_device(m.d_a);
         let _ = b.free_device(m.d_b);
     }
+    for m in lora.attn_value.into_iter().flatten() {
+        let _ = b.free_device(m.d_a);
+        let _ = b.free_device(m.d_b);
+    }
     let _ = b.free_device(lora.d_tmp);
     let _ = b.free_device(lora.d_b_t);
 }
@@ -595,6 +610,7 @@ fn eval_qwen4_candidate(
     usc: &smalltide_model_qwen4::dream_tap::Qwen4UnembedScratch,
     lora: &mut Qwen4DreamLora,
     layer_scales: &[f32],
+    value_scales: &[f32],
     canaries: &[Q4Canary],
     cal_seqs: &[&Q4Seq],
     cal_routes: &[Option<Qwen4RouteTrace>],
@@ -602,6 +618,7 @@ fn eval_qwen4_candidate(
     eval_chunk: usize,
 ) -> Result<(f64, f64, f64, f64), Box<dyn std::error::Error>> {
     lora.scales.copy_from_slice(layer_scales);
+    lora.value_scales.copy_from_slice(value_scales);
 
     // 1. Canary KL
     let mut sum_kl_full = 0.0f64;
@@ -723,6 +740,9 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     eprintln!("  tsuki — Qwen4-35B-A3B Full-40L Method-B Dreaming RL & Hindsight OPSD");
     eprintln!("  Model:   {}", args.model_dir.display());
     eprintln!("  Targets: 40 layers x 2 dense (AttnOut + SharedDown = 80 targets, 0 Coda bias)");
+    if args.attn_value_targets {
+        eprintln!("  + EXPERIMENTAL --attn-value-targets: self_attn.v_proj of the 10 QSA layers (v first, o_proj on residual)");
+    }
     eprintln!("========================================================================");
 
     // 1. Initialize CUDA backend & Qwen4Engine (BF16 dense + NVFP4 experts, 1 lane)
@@ -734,7 +754,6 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         budget_b0 as f64 / 1073741824.0
     );
 
-    let tok = load_qwen4_tokenizer(&args.model_dir)?;
     let mut ecfg = Qwen4EngineConfig::new(&args.model_dir);
     ecfg.lanes = 1;
     ecfg.enable_mtp = false;
@@ -748,6 +767,12 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     ecfg.pager.vram_headroom_mb = 2048;
     ecfg.pager.rescue_mode = Qwen4RescueMode::Exact;
     ecfg.pager.priors_update = false;
+    if args.expert_vram_mb > 0 {
+        ecfg.pager.vram_budget_mb = args.expert_vram_mb;
+    }
+    if args.expert_ram_mb > 0 {
+        ecfg.pager.ram_budget_mb = args.expert_ram_mb;
+    }
 
     let mut engine = Qwen4Engine::load(backend.clone(), ecfg)?;
     let (used_b1, _) = backend.resident_vram_info().unwrap_or((0, 0));
@@ -760,6 +785,161 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         engine.cfg.vocab_size,
         vram_after_engine as f64 / 1073741824.0,
     );
+    eprintln!(
+        "[qwen4-dream] NOTE: standalone dream holds its OWN copy of the model ({:.2} GiB above). To dream on a running server's weights and expert pool instead (no second copy), start the server with `tsuki serve` and pass `--server <url>`.",
+        vram_after_engine as f64 / 1073741824.0,
+    );
+
+    run_dream_qwen4_core(args, &mut engine, &backend, t_total, false).map(|_| ())
+}
+
+/// Runs a Qwen4 dream **inside a live SmallTide server** (`tsuki serve`), on the engine that is
+/// already serving: the same dense weights (FP8 as served), the same MoE expert pool and the same
+/// TideLM RAM/NVMe pager. Nothing is loaded twice, so the only extra VRAM is the dream statistics.
+/// The caller (the server's host-job step) guarantees every lane is idle.
+pub fn run_dream_qwen4_hosted(
+    args: &mut DreamArgs,
+    engine: &mut Qwen4Engine<CudaBackend>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let t_total = Instant::now();
+    let backend = engine.backend.clone();
+    eprintln!("========================================================================");
+    eprintln!("  tsuki — Qwen4-35B-A3B Full-40L Method-B Dream, HOSTED on the live SmallTide engine");
+    eprintln!("  Model:   {}", engine.model_dir.display());
+    eprintln!("  Borrowing the server's dense weights, expert pool + pager and KV pool (no second model copy)");
+    eprintln!("========================================================================");
+
+    let same_dir = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    };
+    if !same_dir(&args.model_dir, &engine.model_dir) {
+        return Err(format!(
+            "hosted dream: --model-dir {} is not the model this server is serving ({})",
+            args.model_dir.display(),
+            engine.model_dir.display()
+        )
+        .into());
+    }
+    let max_fit = engine.max_seq().saturating_sub(64);
+    if args.max_seq_len > max_fit {
+        eprintln!(
+            "[qwen4-dream] hosted: --max-seq-len {} -> {} (server SMALLTIDE_MAX_SEQ={})",
+            args.max_seq_len,
+            max_fit,
+            engine.max_seq()
+        );
+        args.max_seq_len = max_fit;
+    }
+
+    // The dream must see base + `--init-overlay`. If the server is serving something else, switch
+    // for the duration of the dream and switch back afterwards.
+    let served = engine.weights.overlay_path.clone();
+    let want: Option<String> = args
+        .init_overlay
+        .as_ref()
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string());
+    let same_overlay = match (&served, &want) {
+        (None, None) => true,
+        (Some(a), Some(b)) => same_dir(Path::new(a), Path::new(b)),
+        _ => false,
+    };
+    if !same_overlay {
+        eprintln!(
+            "[qwen4-dream] hosted: server serves overlay {:?} but the dream starts from {:?}; switching for the dream",
+            served, want
+        );
+        engine.reload_overlay(Some(want.as_deref().unwrap_or("none")))?;
+    }
+
+    let (used_start, _) = backend.resident_vram_info().unwrap_or((0, 0));
+    engine.hosted_dream_begin()?;
+    let mark = backend.alloc_mark();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_dream_qwen4_core(args, engine, &backend, t_total, true)
+    }));
+    let st = engine.hosted_dream_end();
+
+    // Free whatever the dream still holds (error / early-return paths), leaving alone what the engine
+    // itself allocated meanwhile (KV growth, expert-pool resizes under VRAM pressure).
+    let engine_ranges = st.as_ref().map(|s| s.engine_alloc_ranges.clone()).unwrap_or_default();
+    let mut swept = 0usize;
+    let mut swept_bytes = 0usize;
+    let mut engine_kept_bytes = 0usize;
+    for buf in backend.device_bufs_since(mark) {
+        if engine_ranges.iter().any(|&(lo, hi)| buf.id >= lo && buf.id < hi) {
+            engine_kept_bytes += buf.size_bytes;
+            continue;
+        }
+        swept += 1;
+        swept_bytes += buf.size_bytes;
+        let _ = backend.free_device(buf);
+    }
+    let (used_end, _) = backend.resident_vram_info().unwrap_or((0, 0));
+    if swept > 0 {
+        eprintln!(
+            "[qwen4-dream] hosted: released {} leftover dream buffer(s) ({:.1} MiB)",
+            swept,
+            swept_bytes as f64 / 1048576.0
+        );
+    }
+    if !same_overlay {
+        engine.reload_overlay(Some(served.as_deref().unwrap_or("none")))?;
+    }
+
+    let mut summary = match res {
+        Ok(r) => r?,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "panic".to_string());
+            return Err(format!("hosted dream panicked: {msg}").into());
+        }
+    };
+    if let (Some(st), Some(obj)) = (st, summary.as_object_mut()) {
+        let ps = &engine.pager.stats;
+        let s0 = &st.stats_start;
+        let pool_end = engine.pager.vram_cap + engine.pager.ring_cap;
+        let hosted = serde_json::json!({
+            "second_model_copy": false,
+            "process_vram_gib_before": used_start as f64 / 1073741824.0,
+            "process_vram_gib_after": used_end as f64 / 1073741824.0,
+            "expert_pool_slots_before": st.pool_slots_start,
+            "expert_pool_slots_after": pool_end,
+            "experts_all_resident": engine.pager.all_resident,
+            "vram_hits": ps.vram_hits.saturating_sub(s0.vram_hits),
+            "ram_rescues": ps.ram_rescues.saturating_sub(s0.ram_rescues),
+            "nvme_rescues": ps.nvme_rescues.saturating_sub(s0.nvme_rescues),
+            "rescues_skipped": ps.rescues_skipped.saturating_sub(s0.rescues_skipped),
+            "leftover_buffers_released": swept,
+            "engine_side_new_buffers_mib": engine_kept_bytes as f64 / 1048576.0,
+        });
+        eprintln!("[qwen4-dream] hosted: {hosted}");
+        obj.insert("hosted".to_string(), hosted.clone());
+        // Keep the on-disk summary in step with the reply.
+        let summary_path = args.out_overlay.with_file_name("summary.json");
+        if summary_path.exists() {
+            let _ = std::fs::write(&summary_path, serde_json::to_string_pretty(&summary)?);
+        }
+    }
+    Ok(summary)
+}
+
+/// The dream itself, on an engine that is already loaded: `hosted = false` for the standalone
+/// process (own BF16 engine), `true` on a live server's engine (see `run_dream_qwen4_hosted`).
+fn run_dream_qwen4_core(
+    args: &DreamArgs,
+    engine: &mut Qwen4Engine<CudaBackend>,
+    backend: &Arc<CudaBackend>,
+    t_total: Instant,
+    hosted: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let backend: &CudaBackend = backend;
+    let tok = load_qwen4_tokenizer(&args.model_dir)?;
+    let (used_b1, _) = backend.resident_vram_info().unwrap_or((0, 0));
 
     let n_layers = engine.cfg.num_hidden_layers;
     let h = engine.cfg.hidden_size;
@@ -815,7 +995,9 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
                     b: b.clone(),
                 };
                 attn_bf16 = apply_lowrank_to_bf16(&attn_bf16, &ad, 1.0);
-                engine.patch_layer_bf16(l, QWEN4_ROLE_ATTN_OUT, &attn_bf16)?;
+                if !hosted {
+                    engine.patch_layer_bf16(l, QWEN4_ROLE_ATTN_OUT, &attn_bf16)?;
+                }
             }
             if let Some((rk, in_f, out_f, a, b)) = prev.get(&sh_key) {
                 let ad = LowRankAdapter {
@@ -829,7 +1011,39 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
                     b: b.clone(),
                 };
                 sh_bf16 = apply_lowrank_to_bf16(&sh_bf16, &ad, 1.0);
-                engine.patch_layer_bf16(l, QWEN4_ROLE_SHARED_DOWN, &sh_bf16)?;
+                if !hosted {
+                    engine.patch_layer_bf16(l, QWEN4_ROLE_SHARED_DOWN, &sh_bf16)?;
+                }
+            }
+        }
+
+        // Experimental `v_proj` target (QSA layers): loaded only when asked for, or when the prior
+        // overlay already carries a `v_proj` delta (so a continued run starts from the served weights).
+        let mut v_key: Option<String> = None;
+        let mut v_norm = 0.0f32;
+        if matches!(engine.cfg.layer_kinds[l], Qwen4LayerKind::FullAttention) {
+            let vk = engine.dream_target_key(l, QWEN4_ROLE_ATTN_VALUE);
+            let prev_v = init_ov.as_ref().and_then(|m| m.get(&vk));
+            if args.attn_value_targets || prev_v.is_some() {
+                let mut v_bf16 = load_tensor_bf16(&mut st, &vk)?;
+                if let Some((rk, in_f, out_f, a, b)) = prev_v {
+                    let ad = LowRankAdapter {
+                        key: vk.clone(),
+                        layer_idx: l,
+                        role: TargetRole::Qwen4AttnValue,
+                        out_f: *out_f,
+                        in_f: *in_f,
+                        rank: *rk,
+                        a: a.clone(),
+                        b: b.clone(),
+                    };
+                    v_bf16 = apply_lowrank_to_bf16(&v_bf16, &ad, 1.0);
+                    if !hosted {
+                    engine.patch_layer_bf16(l, QWEN4_ROLE_ATTN_VALUE, &v_bf16)?;
+                }
+                }
+                v_norm = bf16_frobenius_norm(&v_bf16);
+                v_key = Some(vk);
             }
         }
 
@@ -842,6 +1056,8 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
             sh_bf16,
             attn_norm,
             sh_norm,
+            v_key,
+            v_norm,
         });
     }
     eprintln!(
@@ -1083,6 +1299,18 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         }
     }
 
+    if args.attn_value_targets && args.value_check > 0 && seqs.len() > args.value_check {
+        // `--value-check N`: an evenly spaced small batch (keeps +adv / -adv rollouts of several tasks).
+        let n = args.value_check;
+        let stride = seqs.len() as f64 / n as f64;
+        let keep: Vec<usize> = (0..n).map(|j| ((j as f64 * stride) as usize).min(seqs.len() - 1)).collect();
+        let mut idx = 0usize;
+        seqs.retain(|_| {
+            let k = keep.contains(&idx);
+            idx += 1;
+            k
+        });
+    }
     if seqs.is_empty() {
         return Err("No usable training sequences found for Qwen4 dream!".into());
     }
@@ -1230,7 +1458,80 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         capture_probe_dy: false,
         probe_dy_attn: (0..n_layers).map(|_| Vec::new()).collect(),
         probe_dy_sh_down: (0..n_layers).map(|_| Vec::new()).collect(),
+        value: None,
     };
+
+    // Experimental `v_proj` targets of the QSA layers (`--attn-value-targets`, default off).
+    let value_on = args.attn_value_targets;
+    let value_check = if value_on { args.value_check } else { 0 };
+    let (n_q, n_kv, hd) = (engine.cfg.num_attention_heads, engine.cfg.num_key_value_heads, engine.cfg.head_dim);
+    let v_out = n_kv * hd;
+    let zf = n_q * hd;
+    let mut value_layers: Vec<usize> = Vec::new();
+    let max_ctx_rows = seqs
+        .iter()
+        .map(|s| s.ids.len())
+        .chain(canaries.iter().map(|c| c.ids.len()))
+        .max()
+        .unwrap_or(1)
+        + 1;
+    if value_on {
+        let r0_v = args.r0.min(h / 4);
+        let k_sk_v = (r0_v + 16).max(k_sk_q);
+        let max_k = k_sk_v.max(k_sk_q);
+        let sub_rows = 64usize;
+        let wide = if value_check > 0 { max_k.max(h) } else { max_k };
+        let per = n_q / n_kv.max(1);
+        let mut vtargets: Vec<Option<Qwen4ValueTarget>> = (0..n_layers).map(|_| None).collect();
+        for l in 0..n_layers {
+            if !matches!(engine.cfg.layer_kinds[l], Qwen4LayerKind::FullAttention) {
+                continue;
+            }
+            let d_sk = b.alloc_device(h * k_sk_v * 4)?;
+            b.zero_f32(d_sk, h * k_sk_v, stream)?;
+            let d_x_full = b.alloc_device(max_ctx_rows * h * 4)?;
+            vtargets[l] = Some(Qwen4ValueTarget {
+                in_f: h,
+                out_f: v_out,
+                r0: r0_v,
+                k_sk: k_sk_v,
+                rank: 0,
+                d_sk: Some(d_sk),
+                d_q: None,
+                d_g: None,
+                d_r: None,
+                d_x_full: Some(d_x_full),
+                d_x_q: None,
+                d_pull: None,
+                d_c: None,
+                d_r_corr: None,
+                d_grad: None,
+                d_gx: None,
+                keep_dy: false,
+                xbar_q: Vec::new(),
+                gate: Vec::new(),
+                xbar_full: Vec::new(),
+                dy_w_seq: Vec::new(),
+            });
+            value_layers.push(l);
+        }
+        ctx.value = Some(Qwen4ValueCtx {
+            targets: vtargets,
+            sub_rows,
+            max_seq: max_ctx_rows,
+            d_probs: b.alloc_device(sub_rows * n_q * max_ctx_rows * 4)?,
+            d_w: b.alloc_device(max_ctx_rows * max_k * 4)?,
+            d_xbar: b.alloc_device(sub_rows * n_q * wide * 4)?,
+            d_g_rand: b.alloc_device(max_resp_rows * n_q * max_k * 4)?,
+            d_u: b.alloc_device(relay_chunk * h * 4)?,
+            d_z: b.alloc_device(relay_chunk * zf * 4)?,
+            d_zg: b.alloc_device(relay_chunk * per * hd * 4)?,
+            d_xg: b.alloc_device(relay_chunk * per * wide * 4)?,
+            d_delta: b.alloc_device(relay_chunk * h * 4)?,
+            capture_block_out: None,
+            cap_block_out: Vec::new(),
+        });
+    }
 
     let (used_b2, _) = backend.resident_vram_info().unwrap_or((0, 0));
     let dream_extra_mib = used_b2.saturating_sub(used_b1) as f64 / 1048576.0;
@@ -1240,6 +1541,9 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     );
 
     let mut rng = Rng::new(2026_0404);
+    // Separate stream for the `v_proj` sketches so the existing targets see the exact same randoms.
+    let mut rng_v = Rng::new(2026_1211);
+    let mut value_vram_peak = used_b2;
     let fill_g_rand = |rng: &mut Rng, rows: usize, cols: usize, dst: DeviceBuf| -> Result<(), Box<dyn std::error::Error>> {
         let mut g = vec![0.0f32; rows * cols];
         let sc = 1.0 / (cols as f32).sqrt();
@@ -1258,6 +1562,12 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     for can in &mut canaries {
         let nr = can.ids.len() - can.p_len;
         fill_g_rand(&mut rng, nr, max_g_cols, ctx.d_g_rand)?;
+        if let Some(v) = ctx.value.as_ref() {
+            let k_v = v.targets.iter().flatten().map(|t| t.k_sk).max().unwrap_or(0);
+            if k_v > 0 {
+                fill_g_rand(&mut rng_v, nr * n_q, k_v, v.d_g_rand)?;
+            }
+        }
         let mut rtr = Qwen4RouteTrace::new(n_layers, can.ids.len());
         let cap = engine.prefill_for_dream(
             &can.ids,
@@ -1302,6 +1612,27 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
             }
         }
     }
+    // `v_proj` targets: canary range of `xbar` -> U0 (kept on host; projected out of the Stage 1 sketch below).
+    let mut host_u0_v: Vec<Vec<f32>> = (0..n_layers).map(|_| Vec::new()).collect();
+    if let Some(v) = ctx.value.as_mut() {
+        for &l in &value_layers {
+            let Some(vt) = v.targets[l].as_mut() else { continue };
+            let Some(d_sk) = vt.d_sk else { continue };
+            let sk = download_f32(b, d_sk, h * vt.k_sk, stream)?;
+            let (u_full, k_got) = qr_reduced(&sk, h, vt.k_sk);
+            let r0_eff = vt.r0.min(k_got);
+            let mut u0 = vec![0.0f32; h * r0_eff];
+            for r in 0..h {
+                for c_i in 0..r0_eff {
+                    u0[r * r0_eff + c_i] = u_full[r * k_got + c_i];
+                }
+            }
+            host_u0_v[l] = u0;
+            vt.r0 = r0_eff;
+            vt.k_sk = k_sk_q;
+            b.zero_f32(d_sk, h * k_sk_q, stream)?;
+        }
+    }
     eprintln!("[Phase 0] Canary U0 null-space ready in {:.2}s", t_p0.elapsed().as_secs_f64());
 
     // =========================================================================
@@ -1323,6 +1654,9 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     for seq in &mut seqs {
         let nr = seq.ids.len() - seq.p_len;
         fill_g_rand(&mut rng, nr, k_sk_q, ctx.d_g_rand)?;
+        if let Some(v) = ctx.value.as_ref() {
+            fill_g_rand(&mut rng_v, nr * n_q, k_sk_q, v.d_g_rand)?;
+        }
         let cap = engine.prefill_for_dream(
             &seq.ids,
             seq.p_len - 1,
@@ -1518,6 +1852,111 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
             host_q[l].push(q_mat);
         }
     }
+    // `v_proj` targets: null-space basis of `xbar`, per-KV-head Woodbury buffers, and the `o_proj`
+    // pullback `(Wo Wo^T + lambda I)^-1` (lambda = 0.05 * mean diag, same convention as the Gram ridge).
+    let mut host_q_v: Vec<Vec<f32>> = (0..n_layers).map(|_| Vec::new()).collect();
+    let mut value_pull_secs = 0.0f64;
+    if value_on {
+        let t_pull = Instant::now();
+        let d_wo = b.alloc_device(h * zf * 4)?;
+        let d_gram = b.alloc_device(h * h * 4)?;
+        let mut grams: Vec<Vec<f32>> = Vec::with_capacity(value_layers.len());
+        for &l in &value_layers {
+            let Some(vt) = ctx.value.as_mut().and_then(|v| v.targets[l].as_mut()) else { continue };
+            let d_sk = vt.d_sk.take().unwrap();
+            let mut sk = download_f32(b, d_sk, h * k_sk_q, stream)?;
+            let _ = b.free_device(d_sk);
+            let (u0, r0) = (&host_u0_v[l], vt.r0);
+            if r0 > 0 {
+                let mut u0t_sk = vec![0.0f64; r0 * k_sk_q];
+                for i in 0..h {
+                    for r in 0..r0 {
+                        let uv = u0[i * r0 + r] as f64;
+                        for j in 0..k_sk_q {
+                            u0t_sk[r * k_sk_q + j] += uv * (sk[i * k_sk_q + j] as f64);
+                        }
+                    }
+                }
+                for i in 0..h {
+                    for j in 0..k_sk_q {
+                        let mut sub = 0.0f64;
+                        for r in 0..r0 {
+                            sub += (u0[i * r0 + r] as f64) * u0t_sk[r * k_sk_q + j];
+                        }
+                        sk[i * k_sk_q + j] -= sub as f32;
+                    }
+                }
+            }
+            let (q_mat, k_got) = qr_reduced(&sk, h, k_sk_q);
+            vt.rank = k_got;
+            if k_got > 0 {
+                vt.d_q = Some(alloc_upload_f32(b, &q_mat, stream)?);
+                let d_g = b.alloc_device(n_kv * k_got * k_got * 4)?;
+                b.zero_f32(d_g, n_kv * k_got * k_got, stream)?;
+                vt.d_g = Some(d_g);
+                let d_r = b.alloc_device(v_out * k_got * 4)?;
+                b.zero_f32(d_r, v_out * k_got, stream)?;
+                vt.d_r = Some(d_r);
+                vt.d_x_q = Some(b.alloc_device(max_ctx_rows * k_got * 4)?);
+            }
+            if value_check > 0 {
+                let d_grad = b.alloc_device(v_out * h * 4)?;
+                b.zero_f32(d_grad, v_out * h, stream)?;
+                vt.d_grad = Some(d_grad);
+                if k_got > 0 {
+                    let d_gx = b.alloc_device(v_out * k_got * k_got * 4)?;
+                    b.zero_f32(d_gx, v_out * k_got * k_got, stream)?;
+                    vt.d_gx = Some(d_gx);
+                }
+                vt.keep_dy = true;
+            } else if let Some(xf) = vt.d_x_full.take() {
+                let _ = b.free_device(xf);
+            }
+            host_q_v[l] = q_mat;
+
+            // Gram of the (init-overlay-patched) BF16 `o_proj` rows: Wo Wo^T [h, h]
+            let wo_f32: Vec<f32> = layer_meta[l]
+                .attn_bf16
+                .chunks_exact(2)
+                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect();
+            upload_f32(b, d_wo, &wo_f32, stream)?;
+            b.tsuki_gemm_abt_scale_add(d_gram, d_wo, d_wo, h, zf, h, 1.0, 0.0, stream)?;
+            let mut gram = download_f32(b, d_gram, h * h, stream)?;
+            let mut diag = 0.0f64;
+            for i in 0..h {
+                diag += gram[i * h + i] as f64;
+            }
+            let lam = ((diag / h as f64) * 0.05).max(1e-8) as f32;
+            for i in 0..h {
+                gram[i * h + i] += lam;
+            }
+            grams.push(gram);
+        }
+        let _ = b.free_device(d_wo);
+        let _ = b.free_device(d_gram);
+        let n_par = grams.len().max(1);
+        let thr_per = (std::thread::available_parallelism().map_or(1, |n| n.get()) / n_par).max(1);
+        let invs: Vec<Vec<f32>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = grams.iter().map(|g| scope.spawn(move || spd_inverse(g, h, thr_per))).collect();
+            handles.into_iter().map(|j| j.join().expect("spd_inverse thread")).collect()
+        });
+        for (vi, &l) in value_layers.iter().enumerate() {
+            if let Some(vt) = ctx.value.as_mut().and_then(|v| v.targets[l].as_mut()) {
+                vt.d_pull = Some(alloc_upload_f32(b, &invs[vi], stream)?);
+            }
+        }
+        value_pull_secs = t_pull.elapsed().as_secs_f64();
+        if let Some((used_now, _)) = backend.resident_vram_info() {
+            value_vram_peak = value_vram_peak.max(used_now);
+        }
+        eprintln!(
+            "[Stage 1] v_proj targets: {} QSA layers, basis rank {} + o_proj pullback ready in {:.2}s",
+            value_layers.len(),
+            k_sk_q,
+            value_pull_secs
+        );
+    }
     eprintln!(
         "[Stage 1] Null-Space Q_l + Top-64 Pullback done in {:.2}s (mean_ent={:.3})",
         t_s1.elapsed().as_secs_f64(),
@@ -1636,7 +2075,7 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
             );
             if args.critic_diag {
                 engine.free_dream_unembed_scratch(usc);
-                return Ok(());
+                return Ok(serde_json::json!({"mode": "critic-diag"}));
             }
         }
     }
@@ -1860,7 +2299,7 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
             );
         }
         engine.free_dream_unembed_scratch(usc);
-        return Ok(());
+        return Ok(serde_json::json!({"mode": "diagnostic"}));
     }
 
     // =========================================================================
@@ -1869,9 +2308,18 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     let t_s2 = Instant::now();
     ctx.op = Qwen4StreamOp::Stage2BWoodbury;
     let mut s2_toks = 0usize;
+    // `--value-check`: weighted `dy_attn` of every checked sequence, `[seq][value layer][nr * h]`.
+    let mut check_dy: Vec<Vec<Vec<f32>>> = Vec::new();
     for (si, seq) in seqs.iter().enumerate() {
         let nr = seq.ids.len() - seq.p_len;
         let seq_norm = 1.0f32 / (nr.max(1) as f32);
+        if value_check > 0 {
+            if let Some(v) = ctx.value.as_mut() {
+                for vt in v.targets.iter_mut().flatten() {
+                    vt.dy_w_seq.clear();
+                }
+            }
+        }
         ctx.seq_dh_top = seq.dh_top.clone();
         // Exact Weighted Least Squares Woodbury:
         //   X_w = sqrt(w_t / nr) * X   -->  G = sum_i (1/nr_i) sum_t w_{i,t} X X^T
@@ -1895,6 +2343,16 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
             Some(&mut ctx),
             Some(relay_chunk),
         )?;
+        if value_check > 0 {
+            if let Some(v) = ctx.value.as_mut() {
+                check_dy.push(
+                    value_layers
+                        .iter()
+                        .map(|&l| v.targets[l].as_mut().map(|vt| std::mem::take(&mut vt.dy_w_seq)).unwrap_or_default())
+                        .collect(),
+                );
+            }
+        }
         s2_toks += nr;
         if (si + 1) % 20 == 0 || si + 1 == seqs.len() {
             let dt = t_s2.elapsed().as_secs_f64().max(1e-6);
@@ -1909,8 +2367,395 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         }
     }
 
+    // -------------------------------------------------------------------------
+    // `--attn-value-targets`: solve `v_proj` FIRST (per KV head: C_g = R_g (G_g + lambda I)^-1),
+    // then Stage 2C subtracts what it explains from the `o_proj` targets of the same layers.
+    // -------------------------------------------------------------------------
+    let mut value_adapters: Vec<LowRankAdapter> = Vec::new();
+    let mut value_corr: Vec<Option<Vec<f32>>> = (0..n_layers).map(|_| None).collect();
+    let mut value_c_full: Vec<Vec<f32>> = (0..n_layers).map(|_| Vec::new()).collect(); // [k, v_out] before rank truncation
+    let mut value_r_full: Vec<Vec<f32>> = (0..n_layers).map(|_| Vec::new()).collect(); // [v_out, k] (--value-check)
+    let mut value_solve_secs = 0.0f64;
+    let mut value_resid_secs = 0.0f64;
+    let mut value_resid_frac: Vec<(usize, f64)> = Vec::new();
+    if value_on {
+        let t_v = Instant::now();
+        for &l in &value_layers {
+            let rank_o = ctx.layer_targets[l]
+                .iter()
+                .find(|sl| sl.role == QWEN4_ROLE_ATTN_OUT)
+                .map_or(0, |sl| sl.rank);
+            let Some(vt) = ctx.value.as_mut().and_then(|v| v.targets[l].as_mut()) else { continue };
+            let k = vt.rank;
+            let (Some(d_g), Some(d_r)) = (vt.d_g, vt.d_r) else { continue };
+            if k == 0 {
+                continue;
+            }
+            let g_all = download_f32(b, d_g, n_kv * k * k, stream)?;
+            let r_all = download_f32(b, d_r, v_out * k, stream)?; // [v_out, k]
+            let mut c_t = vec![0.0f32; k * v_out]; // [k, v_out]
+            for g in 0..n_kv {
+                let mut g_mat = g_all[g * k * k..(g + 1) * k * k].to_vec();
+                let mut diag_sum = 0.0f64;
+                for i in 0..k {
+                    diag_sum += g_mat[i * k + i] as f64;
+                }
+                let ridge = ((diag_sum / k as f64) * 0.05).max(1e-4) as f32;
+                for i in 0..k {
+                    g_mat[i * k + i] += ridge;
+                }
+                let mut r_t = vec![0.0f32; k * hd];
+                for i in 0..hd {
+                    for j in 0..k {
+                        r_t[j * hd + i] = r_all[(g * hd + i) * k + j];
+                    }
+                }
+                let cg = cholesky_solve(&g_mat, &r_t, k, hd); // [k, hd]
+                for j in 0..k {
+                    for i in 0..hd {
+                        c_t[j * v_out + g * hd + i] = cg[j * hd + i];
+                    }
+                }
+            }
+            let (a_mat, b_mat, r_out) = svd_compress_woodbury(&host_q_v[l], &c_t, h, v_out, k, rank);
+            let finite = a_mat.iter().all(|v| v.is_finite()) && b_mat.iter().all(|v| v.is_finite());
+            if !finite || r_out == 0 {
+                continue;
+            }
+            // The rank-truncated fit in `Q` coordinates: C = B (A Q)  [v_out, k]
+            let aq = matmul_rm(&a_mat, &host_q_v[l], r_out, h, k);
+            let c_fit = matmul_rm(&b_mat, &aq, v_out, r_out, k);
+            vt.d_c = Some(alloc_upload_f32(b, &c_fit, stream)?);
+            if rank_o > 0 {
+                let d_corr = b.alloc_device(h * rank_o * 4)?;
+                b.zero_f32(d_corr, h * rank_o, stream)?;
+                vt.d_r_corr = Some(d_corr);
+            }
+            value_c_full[l] = c_t;
+            if value_check > 0 {
+                value_r_full[l] = r_all;
+            }
+            let key = layer_meta[l].v_key.clone().unwrap_or_else(|| engine.dream_target_key(l, QWEN4_ROLE_ATTN_VALUE));
+            value_adapters.push(LowRankAdapter {
+                key,
+                layer_idx: l,
+                role: TargetRole::Qwen4AttnValue,
+                out_f: v_out,
+                in_f: h,
+                rank: r_out,
+                a: a_mat,
+                b: b_mat, // un-normalized ridge fit until Stage 2C is done
+            });
+        }
+        value_solve_secs = t_v.elapsed().as_secs_f64();
+
+        if value_check == 0 {
+            // Stage 2C: forward-only pass, R_o -= sum_t delta_t (z_t Q_o)^T  (v first, o_proj on the residual)
+            let t_c = Instant::now();
+            ctx.op = Qwen4StreamOp::Stage2CValueResid;
+            ctx.seq_dh_top = Vec::new();
+            for seq in seqs.iter() {
+                let nr = seq.ids.len() - seq.p_len;
+                let seq_norm = 1.0f32 / (nr.max(1) as f32);
+                ctx.seq_row_sqrt_w = (0..nr).map(|i| (seq.weights[i].max(0.0) * seq_norm).sqrt()).collect();
+                ctx.seq_row_weights = Vec::new();
+                let _ = engine.prefill_for_dream(
+                    &seq.ids,
+                    seq.p_len - 1,
+                    seq.ids.len() - 1,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&mut ctx),
+                    Some(relay_chunk),
+                )?;
+            }
+            for &l in &value_layers {
+                let rank_o = ctx.layer_targets[l]
+                    .iter()
+                    .find(|sl| sl.role == QWEN4_ROLE_ATTN_OUT)
+                    .map_or(0, |sl| sl.rank);
+                let d_r_o = ctx.layer_targets[l].iter().find(|sl| sl.role == QWEN4_ROLE_ATTN_OUT).and_then(|sl| sl.d_r);
+                let Some(vt) = ctx.value.as_mut().and_then(|v| v.targets[l].as_mut()) else { continue };
+                if let Some(d_corr) = vt.d_r_corr.take() {
+                    let corr = download_f32(b, d_corr, h * rank_o, stream)?;
+                    let _ = b.free_device(d_corr);
+                    if let Some(d_r_o) = d_r_o {
+                        let r_o = download_f32(b, d_r_o, h * rank_o, stream)?;
+                        let (n_r, n_c) = (l2_norm(&r_o) as f64, l2_norm(&corr) as f64);
+                        value_resid_frac.push((l, if n_r > 0.0 { n_c / n_r } else { 0.0 }));
+                    }
+                    value_corr[l] = Some(corr);
+                }
+            }
+            value_resid_secs = t_c.elapsed().as_secs_f64();
+            ctx.op = Qwen4StreamOp::Stage2BWoodbury;
+            eprintln!(
+                "[Stage 2C] v_proj solved in {:.2}s; residual pass over {} seqs in {:.2}s | ||corr||/||R_o|| per layer: {}",
+                value_solve_secs,
+                seqs.len(),
+                value_resid_secs,
+                value_resid_frac.iter().map(|(l, f)| format!("L{l}={f:.3}")).collect::<Vec<_>>().join(" ")
+            );
+        }
+
+        // Normalize ||B||_F == 0.01 * ||Wv||_F (same 1% step convention as the other targets)
+        for ad in &mut value_adapters {
+            let b_norm = l2_norm(&ad.b);
+            let w_norm = layer_meta[ad.layer_idx].v_norm;
+            if b_norm.is_finite() && b_norm > 1e-12 && w_norm > 0.0 {
+                let sc = 0.01 * w_norm / b_norm;
+                for v in &mut ad.b {
+                    *v *= sc;
+                }
+            } else {
+                ad.a.fill(0.0);
+                ad.b.fill(0.0);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // `--value-check N`: numeric check of the v_proj update, then exit.
+    //   cos    = <dWv, grad> / (|dWv| |grad|), grad = exact gradient of the local loss
+    //            L = sum_t <dy_t, block_out_t> w.r.t. v_proj (attention fixed, F32, no KV quantization)
+    //   fd/an  = central finite difference of the SAME local loss through the real forward
+    //            (FP8 value cache, serving attention kernel) divided by the analytic <grad, dWv>
+    // -------------------------------------------------------------------------
+    if value_check > 0 {
+        let mut lora_v = build_qwen4_lora_gpu(b, &value_adapters, n_layers, engine.prefill_chunk.min(engine.sc.max_rows), stream)?;
+        ctx.op = Qwen4StreamOp::None;
+        let fd_scales = [1.0f32, 0.1f32];
+        eprintln!("\n[Qwen4 --value-check] {} trajectories, {} QSA layers (dWv normalized to 1% of |Wv|)", seqs.len(), value_layers.len());
+        eprintln!("  layer |  cos(rank-{rank}) | cos(full-k) | |grad Q|/|grad| | fd/analytic @1.0 | fd/analytic @0.1 |   <grad,dWv>");
+        let mut rows_json: Vec<Value> = Vec::new();
+        for (vi, &l) in value_layers.iter().enumerate() {
+            let Some(ad) = value_adapters.iter().find(|a| a.layer_idx == l) else { continue };
+            let Some(d_grad) = ctx.value.as_ref().and_then(|v| v.targets[l].as_ref()).and_then(|vt| vt.d_grad) else { continue };
+            let grad = download_f32(b, d_grad, v_out * h, stream)?; // [v_out, h]
+            let r = ad.rank;
+            let k = host_q_v[l].len() / h.max(1);
+            let g_norm = grad.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            // <grad, B A> = sum_ij B[i,j] (grad A^T)[i,j]
+            let a_t: Vec<f32> = {
+                let mut t = vec![0.0f32; h * r];
+                for j in 0..r {
+                    for c_i in 0..h {
+                        t[c_i * r + j] = ad.a[j * h + c_i];
+                    }
+                }
+                t
+            };
+            let gat = matmul_rm(&grad, &a_t, v_out, h, r); // [v_out, r]
+            let inner: f64 = gat.iter().zip(ad.b.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+            // |B A|^2 = sum (B^T B) o (A A^T)
+            let mut dw2 = 0.0f64;
+            for p_i in 0..r {
+                for q_i in 0..r {
+                    let mut btb = 0.0f64;
+                    for i in 0..v_out {
+                        btb += (ad.b[i * r + p_i] as f64) * (ad.b[i * r + q_i] as f64);
+                    }
+                    let mut aat = 0.0f64;
+                    for c_i in 0..h {
+                        aat += (ad.a[p_i * h + c_i] as f64) * (ad.a[q_i * h + c_i] as f64);
+                    }
+                    dw2 += btb * aat;
+                }
+            }
+            let dw_norm = dw2.max(0.0).sqrt();
+            let cos_r = if g_norm > 0.0 && dw_norm > 0.0 { inner / (g_norm * dw_norm) } else { 0.0 };
+            // Before rank truncation: dW = C Q^T, <grad, dW> = sum (grad Q)[i,j] C[i,j]
+            let gq = matmul_rm(&grad, &host_q_v[l], v_out, h, k); // [v_out, k]
+            let gq_norm = gq.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let c_t = &value_c_full[l];
+            let mut inner_k = 0.0f64;
+            for i in 0..v_out {
+                for j in 0..k {
+                    inner_k += (gq[i * k + j] as f64) * (c_t[j * v_out + i] as f64);
+                }
+            }
+            let c_norm = c_t.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let cos_k = if g_norm > 0.0 && c_norm > 0.0 { inner_k / (g_norm * c_norm) } else { 0.0 };
+            let in_basis = if g_norm > 0.0 { gq_norm / g_norm } else { 0.0 };
+            // Where the cosine goes, all inside the basis (vs grad Q):
+            //   cos_pull  : R_v (pseudo-inverse pullback) before the Gram solve
+            //   cos_in    : shared-Gram ridge solution C (what the update uses)
+            //   cos_exact : per-output-dim Gram with the gate inside (exact ridge), and its cosine to C
+            let cosf = |a: &[f64], bb: &[f64]| -> f64 {
+                let (mut ab, mut aa, mut b2) = (0.0f64, 0.0f64, 0.0f64);
+                for (x, y) in a.iter().zip(bb.iter()) {
+                    ab += x * y;
+                    aa += x * x;
+                    b2 += y * y;
+                }
+                if aa > 0.0 && b2 > 0.0 { ab / (aa.sqrt() * b2.sqrt()) } else { 0.0 }
+            };
+            let gq64: Vec<f64> = gq.iter().map(|&x| x as f64).collect(); // [v_out, k]
+            let c_vk: Vec<f64> = {
+                let mut t = vec![0.0f64; v_out * k];
+                for i in 0..v_out {
+                    for j in 0..k {
+                        t[i * k + j] = c_t[j * v_out + i] as f64;
+                    }
+                }
+                t
+            };
+            let r_vk: Vec<f64> = value_r_full[l].iter().map(|&x| x as f64).collect();
+            let cos_pull = if r_vk.len() == gq64.len() { cosf(&r_vk, &gq64) } else { 0.0 };
+            let cos_in = cosf(&c_vk, &gq64);
+            let (mut cos_exact, mut cos_exact_vs_shared) = (0.0f64, 0.0f64);
+            if let Some(d_gx) = ctx.value.as_ref().and_then(|v| v.targets[l].as_ref()).and_then(|vt| vt.d_gx) {
+                if r_vk.len() == v_out * k {
+                    let gx = download_f32(b, d_gx, v_out * k * k, stream)?;
+                    let mut c_ex = vec![0.0f64; v_out * k];
+                    for i in 0..v_out {
+                        let mut g_mat = gx[i * k * k..(i + 1) * k * k].to_vec();
+                        let mut diag_sum = 0.0f64;
+                        for a in 0..k {
+                            diag_sum += g_mat[a * k + a] as f64;
+                        }
+                        let ridge = ((diag_sum / k as f64) * 0.05).max(1e-12) as f32;
+                        for a in 0..k {
+                            g_mat[a * k + a] += ridge;
+                        }
+                        let rhs: Vec<f32> = (0..k).map(|j| value_r_full[l][i * k + j]).collect();
+                        let ci = cholesky_solve(&g_mat, &rhs, k, 1);
+                        for j in 0..k {
+                            c_ex[i * k + j] = ci[j] as f64;
+                        }
+                    }
+                    cos_exact = cosf(&c_ex, &gq64);
+                    cos_exact_vs_shared = cosf(&c_ex, &c_vk);
+                }
+            }
+            // Reference: the existing o_proj target of the same layer, ridge solution vs its own gradient R_o.
+            let mut cos_o_ref = 0.0f64;
+            if let Some(slot) = ctx.layer_targets[l].iter().find(|sl| sl.role == QWEN4_ROLE_ATTN_OUT) {
+                if let (Some(d_g), Some(d_r)) = (slot.d_g, slot.d_r) {
+                    let ko = slot.rank;
+                    if ko > 0 {
+                        let mut g_mat = download_f32(b, d_g, ko * ko, stream)?;
+                        let r_o = download_f32(b, d_r, slot.out_f * ko, stream)?; // [out_f, ko]
+                        let mut diag_sum = 0.0f64;
+                        for a in 0..ko {
+                            diag_sum += g_mat[a * ko + a] as f64;
+                        }
+                        let ridge = ((diag_sum / ko as f64) * 0.05).max(1e-4) as f32;
+                        for a in 0..ko {
+                            g_mat[a * ko + a] += ridge;
+                        }
+                        let mut r_t = vec![0.0f32; ko * slot.out_f];
+                        for i in 0..slot.out_f {
+                            for j in 0..ko {
+                                r_t[j * slot.out_f + i] = r_o[i * ko + j];
+                            }
+                        }
+                        let c_o = cholesky_solve(&g_mat, &r_t, ko, slot.out_f);
+                        let a64: Vec<f64> = c_o.iter().map(|&x| x as f64).collect();
+                        let b64: Vec<f64> = r_t.iter().map(|&x| x as f64).collect();
+                        cos_o_ref = cosf(&a64, &b64);
+                    }
+                }
+            }
+
+            // Finite differences of the local loss through the real forward pass.
+            let zero_sc = vec![0.0f32; n_layers];
+            let mut fd_ratio = [0.0f64; 2];
+            for (fi, &fs) in fd_scales.iter().enumerate() {
+                let mut l_pm = [0.0f64; 2];
+                for (pi, sign) in [1.0f32, -1.0f32].iter().enumerate() {
+                    lora_v.scales.copy_from_slice(&zero_sc);
+                    lora_v.value_scales.copy_from_slice(&zero_sc);
+                    lora_v.value_scales[l] = sign * fs;
+                    for (si, seq) in seqs.iter().enumerate() {
+                        let nr = seq.ids.len() - seq.p_len;
+                        let seq_norm = 1.0f32 / (nr.max(1) as f32);
+                        if let Some(v) = ctx.value.as_mut() {
+                            v.capture_block_out = Some(l);
+                            v.cap_block_out.clear();
+                        }
+                        let _ = engine.prefill_for_dream(
+                            &seq.ids,
+                            seq.p_len - 1,
+                            seq.ids.len() - 1,
+                            false,
+                            Some(&lora_v),
+                            None,
+                            None,
+                            None,
+                            Some(&mut ctx),
+                            Some(eval_chunk),
+                        )?;
+                        let cap = ctx.value.as_mut().map(|v| std::mem::take(&mut v.cap_block_out)).unwrap_or_default();
+                        let dyw = &check_dy[si][vi];
+                        if cap.len() != nr * h || dyw.len() != nr * h {
+                            continue;
+                        }
+                        for t in 0..nr {
+                            let sqw = ((seq.weights[t].max(0.0) * seq_norm).sqrt()) as f64;
+                            let mut dot = 0.0f64;
+                            for d in 0..h {
+                                dot += (dyw[t * h + d] as f64) * (cap[t * h + d] as f64);
+                            }
+                            l_pm[pi] += sqw * dot;
+                        }
+                    }
+                }
+                let fd = (l_pm[0] - l_pm[1]) / (2.0 * fs as f64);
+                fd_ratio[fi] = if inner.abs() > 0.0 { fd / inner } else { 0.0 };
+            }
+            if let Some(v) = ctx.value.as_mut() {
+                v.capture_block_out = None;
+            }
+            eprintln!(
+                "  L{l:02}   |     {cos_r:+.4}    |   {cos_k:+.4}   |      {in_basis:.4}     |      {:+.4}      |      {:+.4}      | {inner:+.4e}",
+                fd_ratio[0], fd_ratio[1]
+            );
+            eprintln!(
+                "        in-basis: cos(R_v,gradQ)={cos_pull:+.4} cos(C,gradQ)={cos_in:+.4} | exact-Gram: cos(C_ex,gradQ)={cos_exact:+.4} cos(C_ex,C)={cos_exact_vs_shared:+.4} | o_proj ref cos(C_o,R_o)={cos_o_ref:+.4}"
+            );
+            rows_json.push(serde_json::json!({
+                "layer": l,
+                "cos_rank_r": cos_r,
+                "cos_full_k": cos_k,
+                "grad_in_basis_frac": in_basis,
+                "fd_over_analytic_s1": fd_ratio[0],
+                "fd_over_analytic_s0p1": fd_ratio[1],
+                "in_basis_cos_pullback_r": cos_pull,
+                "in_basis_cos_shared_gram": cos_in,
+                "in_basis_cos_exact_gram": cos_exact,
+                "cos_exact_vs_shared_gram": cos_exact_vs_shared,
+                "o_proj_ref_cos_solution_vs_gradient": cos_o_ref,
+                "inner": inner,
+                "grad_norm": g_norm,
+            }));
+        }
+        let check_path = args.out_overlay.with_file_name("value_check.json");
+        if let Some(parent) = check_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(
+            &check_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "trajectories": seqs.len(),
+                "response_tokens": total_train_toks,
+                "rank": rank,
+                "basis_cols": k_sk_q,
+                "layers": rows_json,
+            }))?,
+        )?;
+        eprintln!("[Qwen4 --value-check] saved {}", check_path.display());
+        free_qwen4_lora_gpu(b, lora_v);
+        engine.free_dream_unembed_scratch(usc);
+        return Ok(serde_json::json!({"mode": "diagnostic"}));
+    }
+
     // Solve closed-form Woodbury `G @ C^T = R^T` + Eckart-Young SVD compression to `rank` + 1% norm!
     let mut adapters: Vec<LowRankAdapter> = Vec::with_capacity(n_layers * 2);
+    let mut n_dropped_targets = 0usize;
     for l in 0..n_layers {
         for (si, slot) in ctx.layer_targets[l].iter_mut().enumerate() {
             let k_got = slot.rank;
@@ -1920,7 +2765,17 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
             let d_g = slot.d_g.take().unwrap();
             let d_r = slot.d_r.take().unwrap();
             let mut g_mat = download_f32(b, d_g, k_got * k_got, stream)?;
-            let r_mat = download_f32(b, d_r, slot.out_f * k_got, stream)?; // [out_f, k_got]
+            let mut r_mat = download_f32(b, d_r, slot.out_f * k_got, stream)?; // [out_f, k_got]
+            if slot.role == QWEN4_ROLE_ATTN_OUT {
+                // `--attn-value-targets`: o_proj fits what the already-solved v_proj did not explain.
+                if let Some(corr) = value_corr[l].as_ref() {
+                    if corr.len() == r_mat.len() {
+                        for (rv, cv) in r_mat.iter_mut().zip(corr.iter()) {
+                            *rv -= *cv;
+                        }
+                    }
+                }
+            }
             let _ = b.free_device(d_g);
             let _ = b.free_device(d_r);
             if let Some(d_q) = slot.d_q.take() {
@@ -1962,6 +2817,21 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
                     *v *= sc;
                 }
             } else {
+                // A target with no usable solution must never pass silently: it contributes nothing.
+                let nf = |v: &[f32]| v.iter().filter(|x| !x.is_finite()).count();
+                eprintln!(
+                    "[Stage 2B] WARNING: L{l} role={} has no usable solution and is dropped (non-finite: G {}/{}, R {}/{}, C {}/{}, Q {}/{}; |B|={b_norm:e})",
+                    slot.role,
+                    nf(&g_mat),
+                    g_mat.len(),
+                    nf(&r_mat),
+                    r_mat.len(),
+                    nf(&c_t),
+                    c_t.len(),
+                    nf(&host_q[l][si]),
+                    host_q[l][si].len()
+                );
+                n_dropped_targets += 1;
                 a_mat.fill(0.0);
                 b_mat.fill(0.0);
             }
@@ -1983,29 +2853,72 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
             });
         }
     }
+    adapters.extend(value_adapters.iter().cloned());
+    if let Some(v) = ctx.value.take() {
+        for vt in v.targets.into_iter().flatten() {
+            for d in [vt.d_sk, vt.d_q, vt.d_g, vt.d_r, vt.d_x_full, vt.d_x_q, vt.d_pull, vt.d_c, vt.d_r_corr, vt.d_grad, vt.d_gx]
+                .into_iter()
+                .flatten()
+            {
+                let _ = b.free_device(d);
+            }
+        }
+        for d in [v.d_probs, v.d_w, v.d_xbar, v.d_g_rand, v.d_u, v.d_z, v.d_zg, v.d_xg, v.d_delta] {
+            let _ = b.free_device(d);
+        }
+    }
     eprintln!(
         "[Stage 2B] Full-40L Method-B VJP + Woodbury solved {} LoRA targets (rank={}) in {:.2}s",
         adapters.len(),
         rank,
         t_s2.elapsed().as_secs_f64()
     );
+    if n_dropped_targets > 0 {
+        eprintln!("[Stage 2B] WARNING: {n_dropped_targets} target(s) had no usable solution; the overlay will not contain them.");
+    }
 
     // =========================================================================
     // STAGE 3: Symmetric 8-Block Equal-KL Huberized Non-Negative Method X QP
     // =========================================================================
     let t_s3 = Instant::now();
     // 8 symmetric blocks of 5 layers each across ALL 40 layers (ZERO Coda bias!)
-    let blocks: Vec<Q4DepthBlock> = vec![
-        Q4DepthBlock { name: "B0_L00-04", layers: (0..5).collect(), probe_eps: 0.30 },
-        Q4DepthBlock { name: "B1_L05-09", layers: (5..10).collect(), probe_eps: 0.30 },
-        Q4DepthBlock { name: "B2_L10-14", layers: (10..15).collect(), probe_eps: 0.30 },
-        Q4DepthBlock { name: "B3_L15-19", layers: (15..20).collect(), probe_eps: 0.30 },
-        Q4DepthBlock { name: "B4_L20-24", layers: (20..25).collect(), probe_eps: 0.30 },
-        Q4DepthBlock { name: "B5_L25-29", layers: (25..30).collect(), probe_eps: 0.30 },
-        Q4DepthBlock { name: "B6_L30-34", layers: (30..35).collect(), probe_eps: 0.30 },
-        Q4DepthBlock { name: "B7_L35-39", layers: (35..40).collect(), probe_eps: 0.30 },
+    let mut blocks: Vec<Q4DepthBlock> = vec![
+        Q4DepthBlock { name: "B0_L00-04", layers: (0..5).collect(), probe_eps: 0.30, value: false },
+        Q4DepthBlock { name: "B1_L05-09", layers: (5..10).collect(), probe_eps: 0.30, value: false },
+        Q4DepthBlock { name: "B2_L10-14", layers: (10..15).collect(), probe_eps: 0.30, value: false },
+        Q4DepthBlock { name: "B3_L15-19", layers: (15..20).collect(), probe_eps: 0.30, value: false },
+        Q4DepthBlock { name: "B4_L20-24", layers: (20..25).collect(), probe_eps: 0.30, value: false },
+        Q4DepthBlock { name: "B5_L25-29", layers: (25..30).collect(), probe_eps: 0.30, value: false },
+        Q4DepthBlock { name: "B6_L30-34", layers: (30..35).collect(), probe_eps: 0.30, value: false },
+        Q4DepthBlock { name: "B7_L35-39", layers: (35..40).collect(), probe_eps: 0.30, value: false },
     ];
+    if value_on && !value_adapters.is_empty() {
+        // The v_proj adapters get their own Equal-KL blocks (lower / upper QSA layers) and the same line search.
+        let lo: Vec<usize> = value_layers.iter().copied().filter(|&l| l < n_layers / 2).collect();
+        let hi: Vec<usize> = value_layers.iter().copied().filter(|&l| l >= n_layers / 2).collect();
+        if !lo.is_empty() {
+            blocks.push(Q4DepthBlock { name: "V0_QSA_lower", layers: lo, probe_eps: 0.30, value: true });
+        }
+        if !hi.is_empty() {
+            blocks.push(Q4DepthBlock { name: "V1_QSA_upper", layers: hi, probe_eps: 0.30, value: true });
+        }
+    }
     let n_blk = blocks.len();
+    // (layer scales, v_proj scales) for a per-block scale vector
+    let split_scales = |blk_scales: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        let mut sc = vec![0.0f32; n_layers];
+        let mut vsc = vec![0.0f32; n_layers];
+        for (bi, blk) in blocks.iter().enumerate() {
+            for &l in &blk.layers {
+                if blk.value {
+                    vsc[l] = blk_scales[bi];
+                } else {
+                    sc[l] = blk_scales[bi];
+                }
+            }
+        }
+        (sc, vsc)
+    };
 
     // Select up to 32 strictly PAIRED, balanced calibration sequences (matched +adv/-adv per task,
     // stratified across Tool & Code tasks, plus OPSD episodes if present) so Stage 3/4 measures
@@ -2087,7 +3000,7 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         cal_routes.resize_with(cal_seqs.len(), || None);
     }
 
-    let mut lora_gpu = build_qwen4_lora_gpu(b, &adapters, n_layers, engine.sc.max_rows, stream)?;
+    let mut lora_gpu = build_qwen4_lora_gpu(b, &adapters, n_layers, engine.prefill_chunk.min(engine.sc.max_rows), stream)?;
 
     // Probe each block independently -> equalize KL curvature -> solve NNQP!
     let mut blk_gain = vec![0.0f64; n_blk];
@@ -2095,15 +3008,15 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     let mut blk_eps = vec![0.0f64; n_blk];
     eprintln!("[Stage 3] Probing {} symmetric depth blocks (routes={})...", n_blk, if use_frozen_s3 { "frozen" } else { "live" });
     for (bi, blk) in blocks.iter().enumerate() {
-        let mut sc = vec![0.0f32; n_layers];
-        for &l in &blk.layers {
-            sc[l] = blk.probe_eps;
-        }
+        let mut probe = vec![0.0f32; n_blk];
+        probe[bi] = blk.probe_eps;
+        let (sc, vsc) = split_scales(&probe);
         let (gain, kl_full, kl_t1, flip) = eval_qwen4_candidate(
-            &mut engine,
+            &mut *engine,
             &usc,
             &mut lora_gpu,
             &sc,
+            &vsc,
             &canaries,
             &cal_seqs,
             &cal_routes,
@@ -2174,17 +3087,14 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         if tau == 0.0 {
             continue;
         }
-        let mut sc = vec![0.0f32; n_layers];
-        for (bi, blk) in blocks.iter().enumerate() {
-            for &l in &blk.layers {
-                sc[l] = base_blk_scales[bi] * tau;
-            }
-        }
+        let tau_scales: Vec<f32> = base_blk_scales.iter().map(|&x| x * tau).collect();
+        let (sc, vsc) = split_scales(&tau_scales);
         let (gain, kl_full, kl_t1, flip) = eval_qwen4_candidate(
-            &mut engine,
+            &mut *engine,
             &usc,
             &mut lora_gpu,
             &sc,
+            &vsc,
             &canaries,
             &cal_seqs,
             &cal_routes,
@@ -2211,12 +3121,8 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         }
     }
 
-    let mut final_layer_scales = vec![0.0f32; n_layers];
-    for (bi, blk) in blocks.iter().enumerate() {
-        for &l in &blk.layers {
-            final_layer_scales[l] = base_blk_scales[bi] * best_tau;
-        }
-    }
+    let best_scales: Vec<f32> = base_blk_scales.iter().map(|&x| x * best_tau).collect();
+    let (mut final_layer_scales, mut final_value_scales) = split_scales(&best_scales);
 
     // Live-route audit: guard against actual divergence (live_gain <= 0 or live_kl > max(0.012, 8*max_can_kl))
     // without crushing tau below Qwen4's ~0.003 discrete 256-expert top-8 routing floor!
@@ -2228,16 +3134,14 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     if best_tau > 0.0 && use_frozen_s3 {
         let mut cur_tau = best_tau;
         for _attempt in 0..4 {
-            for (bi, blk) in blocks.iter().enumerate() {
-                for &l in &blk.layers {
-                    final_layer_scales[l] = base_blk_scales[bi] * cur_tau;
-                }
-            }
+            let cur_scales: Vec<f32> = base_blk_scales.iter().map(|&x| x * cur_tau).collect();
+            (final_layer_scales, final_value_scales) = split_scales(&cur_scales);
             let (lg, lkf, lkt, lfl) = eval_qwen4_candidate(
-                &mut engine,
+                &mut *engine,
                 &usc,
                 &mut lora_gpu,
                 &final_layer_scales,
+                &final_value_scales,
                 &canaries,
                 &cal_seqs,
                 &cal_routes,
@@ -2272,7 +3176,11 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     let mut nz_adapters: Vec<LowRankAdapter> = Vec::new();
     let mut nz_scales: Vec<f32> = Vec::new();
     for ad in &adapters {
-        let sc = final_layer_scales[ad.layer_idx];
+        let sc = if ad.role == TargetRole::Qwen4AttnValue {
+            final_value_scales[ad.layer_idx]
+        } else {
+            final_layer_scales[ad.layer_idx]
+        };
         if sc.is_finite() && sc.abs() > 1e-8 && ad.a.iter().all(|v| v.is_finite()) && ad.b.iter().all(|v| v.is_finite()) {
             nz_adapters.push(ad.clone());
             nz_scales.push(sc);
@@ -2340,7 +3248,7 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         })
         .collect();
     let live_within_kl = live_audit_kl_full <= live_kl_cap && live_audit_gain > 0.0;
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "engine": "qwen4-35b-a3b",
         "model_dir": args.model_dir.to_string_lossy(),
         "out_overlay": args.out_overlay.to_string_lossy(),
@@ -2367,6 +3275,37 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
         "elapsed_secs": t_total.elapsed().as_secs_f64(),
         "blocks": block_shares,
     });
+    if args.expert_vram_mb > 0 {
+        let (used_end, _) = backend.resident_vram_info().unwrap_or((0, 0));
+        let ps = engine.pager.stats.clone();
+        summary["small_vram"] = serde_json::json!({
+            "expert_vram_mb": args.expert_vram_mb,
+            "process_vram_gib_at_end": used_end as f64 / 1073741824.0,
+            "vram_resident_experts": ps.vram_resident,
+            "ram_warm_experts": ps.ram_warm,
+            "nvme_cold_experts": ps.nvme_cold,
+            "vram_hits": ps.vram_hits,
+            "ram_rescues": ps.ram_rescues,
+            "nvme_rescues": ps.nvme_rescues,
+            "rescues_skipped": ps.rescues_skipped,
+            "routed_weight_skipped_frac": if ps.routed_weight_total > 0.0 { ps.routed_weight_skipped / ps.routed_weight_total } else { 0.0 },
+        });
+        eprintln!("[qwen4-dream] small-VRAM run: process VRAM at end {:.2} GiB | experts VRAM/RAM/NVMe = {}/{}/{} | hits={} ram_rescues={} nvme_rescues={} skipped={}",
+            used_end as f64 / 1073741824.0, ps.vram_resident, ps.ram_warm, ps.nvme_cold, ps.vram_hits, ps.ram_rescues, ps.nvme_rescues, ps.rescues_skipped);
+    }
+    if value_on {
+        // Extra keys only with the experimental flag, so the default summary.json is byte-compatible.
+        summary["attn_value_targets"] = serde_json::json!({
+            "layers": value_layers,
+            "solve_order": "v_proj first, o_proj on the residual (Stage 2C forward pass)",
+            "extra_vram_peak_mib": value_vram_peak.saturating_sub(used_b1) as f64 / 1048576.0,
+            "pullback_secs": value_pull_secs,
+            "solve_secs": value_solve_secs,
+            "residual_pass_secs": value_resid_secs,
+            "resid_corr_over_r_o": value_resid_frac.iter().map(|(l, f)| serde_json::json!({"layer": l, "frac": f})).collect::<Vec<_>>(),
+            "final_value_scales": value_layers.iter().map(|&l| final_value_scales[l]).collect::<Vec<_>>(),
+        });
+    }
     std::fs::write(&summary_path, serde_json::to_string_pretty(&summary)?)?;
 
     // Free remaining GPU scratch cleanly
@@ -2406,5 +3345,5 @@ pub fn run_dream_qwen4(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error
     );
     eprintln!("  Summary saved: {}", summary_path.display());
     eprintln!("========================================================================");
-    Ok(())
+    Ok(summary)
 }

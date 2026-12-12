@@ -1,11 +1,3 @@
-
-
-# I found big memory problem in this product and I'm working on it.
-
-
-
-
-
 # Tsuki (月)
 
 
@@ -17,7 +9,9 @@
 
 **Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+242–274 MiB` extra VRAM ($O(1)$ in dataset token count)**, **zero Python/PyTorch**, and **0% serving slowdown**.
 
-> Benchmarked on **96 GB workstation GPUs (RTX PRO 6000)** and **128 GB unified-memory DGX Spark GB10** — with only `+242–274 MiB` extra dream VRAM, Qwen4-35B-A3B full 40-layer continual RL runs right alongside a live serving engine on 96 GB GPUs (SmallTide's TideLM pager also supports smaller VRAM budgets; 16 GB end-to-end dream benchmarks are not yet measured).
+> Benchmarked on **96 GB workstation GPUs (RTX PRO 6000)** and **128 GB unified-memory DGX Spark GB10** — with only `+242–274 MiB` extra dream VRAM, Qwen4-35B-A3B full 40-layer continual RL runs **inside the live SmallTide server, on the model that is already loaded** (`tsuki serve`). On SmallTide's 16 GB profile the server process went `14.12 GiB → 14.16 GiB` across a dream (see [Sharing the model with the server](#sharing-the-model-with-the-server-tsuki-serve)).
+
+> **Memory correction (December 2026).** Earlier versions of this README said a dream costs only `+242–274 MiB` next to a running SmallTide server. That figure was the dream's own statistics. Until this release `tsuki dream` also loaded a **second copy of the model** in its own process (up to `21.6 GiB` with every expert resident), so it did not fit next to a server on small GPUs. This is fixed: when the server is started with `tsuki serve`, the dream runs inside it and borrows its weights, expert pool and pager. A buffer-size bug that could overwrite `64 KiB` of neighbouring VRAM during a dream was fixed at the same time.
 
 ---
 
@@ -25,8 +19,8 @@
 
 | | PyTorch LoRA / GRPO | **SmallTide × Tsuki (Pure Rust)** |
 | :--- | :--- | :--- |
-| **Verified Hardware** | `48–80 GB+` (`41.61 GiB` peak on 30B; Qwen4-35B BF16 weights alone `~70 GB`) | **96 GB GPU & 128 GB DGX Spark** (`~4.8 GiB` non-paged dense + `+242–274 MiB` dream; TideLM paging supported, 16 GB unbenchmarked) |
-| **Extra Training VRAM** | **`+12.84 GiB`** (`41.61 GiB` peak, measured 30B PyTorch LoRA GRPO w/ grad ckpt) | **`+242–274 MiB`** (Qwen4-35B-A3B, $O(1)$ in tokens; `+610 MiB` on 30B Inkling-2-Mini) |
+| **Verified Hardware** | `48–80 GB+` (`41.61 GiB` peak on 30B; Qwen4-35B BF16 weights alone `~70 GB`) | **96 GB GPU & 128 GB DGX Spark** (dream shares the server's model: `+242–274 MiB`; SmallTide 16 GB profile measured at `14.2 GiB` total, ~4× slower than all-resident) |
+| **Extra Training VRAM** | **`+12.84 GiB`** (`41.61 GiB` peak, measured 30B PyTorch LoRA GRPO w/ grad ckpt) | **`+242–274 MiB`** (Qwen4-35B-A3B on top of the model the server already holds, $O(1)$ in tokens; `+610 MiB` on 30B Inkling-2-Mini) |
 | **Compute Scaling** | $O(T^2)$ attention backprop × multi-epoch | **$O(1)$ per-token Method-B VJP · 1-pass closed-form** |
 | **Runtime Stack** | Python + PyTorch + CUDA venv | **Single native Rust binary (zero Python)** |
 | **Serving Overhead** | Runtime LoRA adapter matmul cost | **`0%` (direct BF16/FP8 merge at startup)** |
@@ -34,11 +28,31 @@
 
 ---
 
+## Sharing the Model with the Server (`tsuki serve`)
+
+`tsuki serve <env file>` is the SmallTide server (same `.env` presets, same endpoints) plus one extra endpoint that lets `tsuki dream` run **inside the server process**. The dream then uses the dense weights, the expert pool and the TideLM pager the server already has, so no second copy of the model is loaded and cold experts are streamed from RAM/NVMe by SmallTide itself.
+
+| | All experts in VRAM (96 GB profile) | SmallTide 16 GB profile (`10.16 GiB` experts in VRAM, `6 GiB` in RAM, rest on NVMe) |
+| :--- | :--- | :--- |
+| Second copy of the model | none | none |
+| Extra VRAM during the dream | `+272 MiB` | `+272–274 MiB` |
+| Server process VRAM, before → after | `23.30 → 23.40 GiB` | `14.12 → 14.16 GiB` |
+| Dream time (54 sequences, 44K response tokens) | `365 s` | `1446–1933 s` |
+| Result (`tau` / live gain / live KL) | `1.25` / `+0.0201` / `0.0023` | `1.25` / `+0.0196` / `0.0022` |
+| Night 2 stacked on Night 1, then `0.9 s` hot reload | — | verified |
+
+- Measured on an RTX PRO 6000 with the server limited by SmallTide's published 16 GB profile; it has not yet been run on a physical 16 GB card.
+- On the 16 GB profile a dream is about **4–5× slower** than with every expert in VRAM: a dream is a prefill-style workload, each 256-token chunk routes to most experts of a layer, and the ones outside VRAM are fetched (exactly, none skipped) for every chunk.
+- While a dream runs, the server holds chat requests and answers them when the dream ends.
+- **Standalone mode** (`tsuki dream --server none`, or a server that was not started with `tsuki serve`): the dream loads its own copy of the model (BF16 dense `4.34 GiB` + experts, `14.8 GiB` with the 16 GB profile's expert budget via `--expert-vram-mb 10400 --expert-ram-mb 6144`, up to `21.6 GiB` with every expert resident). On a GPU that cannot hold both, stop the server first.
+
+---
+
 ## Benchmarks
 
 ### 1. Qwen4-35B-A3B-NVFP4 — Full-40L Multi-Night Continual RL (80 Dense Targets, Zero Coda Bias)
 
-- **Memory & Throughput (RTX PRO 6000 96 GB, running alongside live `:8001` server)**:
+- **Memory & Throughput (RTX PRO 6000 96 GB; these runs used standalone mode next to the live `:8001` server, i.e. the dream held its own copy of the model — the figures below are the dream's extra VRAM on top of that copy)**:
   - `30K` ctx / `3.8K` resp (`12` waking-log OPSD episodes): **`+242.0 MiB`** extra VRAM
   - `169K` ctx / `123K` resp (`119` RLVR seqs — 32× more resp tokens): **`+256.0 MiB`** extra VRAM
   - `500K` ctx / `372K` resp (`323` RLVR seqs — 97× more resp tokens): **`+272.0 MiB`** extra VRAM
@@ -97,7 +111,7 @@ Measured apples-to-apples on **Inkling-2-Mini 30B (All 48 Logical Layers)** usin
 | **In-Distribution (`night1`, 144)** | `56.94% → 63.19%` (`+6.25 pts`) | `56.94% → 61.81%` (`+4.86 pts`) | `-1.39 pts` |
 | **Held-Out Unseen (`test32`, 256)** | `57.81% → 55.47%` (`-2.34 pts`) | `57.81% → 58.59%` (`+0.78 pts`) | `+3.12 pts` |
 
-*\*`18.48 GiB` peak reflects 100% VRAM-resident MoE experts when running on a 96 GB GPU (`17.88 GiB` full-resident base + `+610 MiB` Tsuki). SmallTide's TideLM pager can stream cold experts from RAM/NVMe for smaller VRAM budgets (fixed non-paged memory is `~4.8 GiB` dense + `+242–274 MiB` Tsuki on Qwen4-35B-A3B, and `~2.2 GiB` dense + `+610 MiB` Tsuki on Inkling-2-Mini; end-to-end 16 GB dream runs are not yet benchmarked).*
+*\*`18.48 GiB` peak reflects 100% VRAM-resident MoE experts when running on a 96 GB GPU (`17.88 GiB` full-resident base + `+610 MiB` Tsuki). SmallTide's TideLM pager can stream cold experts from RAM/NVMe for smaller VRAM budgets (fixed non-paged memory is `~4.8 GiB` dense + `+242–274 MiB` Tsuki on Qwen4-35B-A3B, and `~2.2 GiB` dense + `+610 MiB` Tsuki on Inkling-2-Mini; for the measured 16 GB-profile dream see [Sharing the model with the server](#sharing-the-model-with-the-server-tsuki-serve)).*
 
 *Note on Qwen4-35B-A3B PyTorch GRPO: BF16 dequantized weights alone require `~70 GB` VRAM before activations/gradients/optimizer states (cannot fit alongside a live server even on a 96 GB GPU, and OOMs 24–48 GB cards), and no official HuggingFace `modeling_qwen4.py` exists yet — highlighting why native SmallTide × Tsuki (`+242–274 MiB` extra VRAM, pure Rust) unlocks continual RL alongside serving on workstation GPUs.*
 
@@ -181,9 +195,13 @@ Optional flags:
 
 ### Step 2 — Start SmallTide with Automatic Overlay Loading
 
-Either let your patched `.env` handle it automatically:
+Start the server with **`tsuki serve`** so that dreams can run inside it (it takes the same `.env` preset as `smalltide-cli serve`; run it from the SmallTide folder):
 ```powershell
 cd C:\path\to\smalltide
+..\tsuki\target\release\tsuki.exe serve .env.qwen4.rtx-pro-6000
+```
+Plain `smalltide-cli serve` still works, but then a dream has to load its own copy of the model (standalone mode):
+```powershell
 .\target\release\smalltide-cli.exe serve .env.qwen4.rtx-pro-6000
 ```
 Or pass `--overlay auto` (or an explicit path) on the CLI at any time:

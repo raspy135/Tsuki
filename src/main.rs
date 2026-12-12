@@ -18,14 +18,179 @@ use collect::{run_collect, run_eval, CollectArgs, EvalArgs};
 use compare::{run_compare, CompareArgs};
 use distiller::{run_distill, DistillArgs};
 use dream::{run_dream, DreamArgs};
-use dream_qwen4::{is_qwen4_model_dir, run_dream_qwen4};
+use dream_qwen4::{is_qwen4_model_dir, run_dream_qwen4, run_dream_qwen4_hosted};
+
+/// Default SmallTide endpoint probed for a dream-hosting server (`TSUKI_SERVER` overrides it).
+const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8001";
 
 fn run_dream_auto(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     if is_qwen4_model_dir(&args.model_dir) {
+        // Dream on the running server's engine whenever one can host it: the server already holds the
+        // dense weights and the (paged) expert pool, so nothing has to be loaded a second time.
+        match args.server.as_deref().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off") => {}
+            Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("auto") => {
+                // An explicit server must work: do not silently load a second model copy.
+                return dream_on_server(s, args);
+            }
+            _ => {
+                let url = std::env::var("TSUKI_SERVER")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+                match probe_dream_host(&url) {
+                    Some(server_model) if same_path(&server_model, &args.model_dir) => {
+                        return dream_on_server(&url, args);
+                    }
+                    Some(server_model) => eprintln!(
+                        "[tsuki] {url} can host dreams but serves another model ({}); dreaming standalone.",
+                        server_model.display()
+                    ),
+                    None => {}
+                }
+            }
+        }
         run_dream_qwen4(args)
     } else {
         run_dream(args)
     }
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn host_job_url(base_url: &str) -> String {
+    let b = base_url.trim().trim_end_matches('/');
+    let b = b.strip_suffix("/v1").unwrap_or(b);
+    format!("{b}/v1/host/job")
+}
+
+/// Asks the server at `base_url` whether it can run a dream on its own engine (`tsuki serve`).
+/// Returns the model directory it serves, or `None` if there is no such server.
+fn probe_dream_host(base_url: &str) -> Option<PathBuf> {
+    let resp = http_client::http_get(&host_job_url(base_url), None, 3).ok()?;
+    if resp.status != 200 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).ok()?;
+    if v.get("host_job").and_then(|x| x.as_bool()) != Some(true) {
+        return None;
+    }
+    Some(PathBuf::from(v.get("model_dir").and_then(|x| x.as_str()).unwrap_or("")))
+}
+
+/// Runs the dream inside the server at `base_url` (started with `tsuki serve`), on the engine that
+/// is already serving, and waits for it. Files are read and written by the server process, so every
+/// path is made absolute first.
+fn dream_on_server(base_url: &str, args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if probe_dream_host(base_url).is_none() {
+        return Err(format!(
+            "{base_url} cannot host a dream: start the server with `tsuki serve <same arguments as smalltide-cli serve>` (or pass `--server none` to dream standalone with a second copy of the model)"
+        )
+        .into());
+    }
+    let cwd = std::env::current_dir()?;
+    let abs = |p: &mut PathBuf| {
+        if !p.as_os_str().is_empty() && p.is_relative() {
+            *p = cwd.join(&*p);
+        }
+    };
+    let mut a = args.clone();
+    a.server = None;
+    abs(&mut a.model_dir);
+    abs(&mut a.rollouts_jsonl);
+    abs(&mut a.base_eval_json);
+    abs(&mut a.night1_tasks_jsonl);
+    abs(&mut a.out_overlay);
+    for p in [&mut a.opsd_tasks_jsonl, &mut a.replay_opsd_jsonl, &mut a.init_overlay] {
+        if let Some(p) = p.as_mut() {
+            abs(p);
+        }
+    }
+    eprintln!(
+        "[tsuki] Dreaming on the live server at {base_url} (its weights, expert pool and pager; no second model copy)."
+    );
+    eprintln!("[tsuki] Progress is printed in the server's log. The server queues chat requests until the dream ends.");
+    let body = serde_json::json!({ "tsuki_dream": a });
+    let resp = http_client::http_post_json(
+        &host_job_url(base_url),
+        body.to_string().as_bytes(),
+        None,
+        7 * 24 * 3600,
+    )?;
+    let v: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("bad reply from {base_url} (HTTP {}): {e}", resp.status))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(format!(
+            "dream on server failed: {}",
+            v.get("error").and_then(|x| x.as_str()).unwrap_or("unknown error")
+        )
+        .into());
+    }
+    let s = &v["summary"];
+    let f = |k: &str| s.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+    eprintln!(
+        "[tsuki] Dream on server COMPLETE in {:.1}s | extra VRAM +{:.1} MiB | tau={:.3} | live_gain={:+.5} | live_KL={:.6}",
+        f("elapsed_secs"),
+        f("extra_vram_mib"),
+        f("best_tau"),
+        f("live_audit_gain"),
+        f("live_audit_kl_full")
+    );
+    if let Some(h) = s.get("hosted") {
+        eprintln!("[tsuki] hosted: {h}");
+    }
+    eprintln!("[tsuki] Overlay: {}", a.out_overlay.display());
+    Ok(())
+}
+
+/// Host-job handler installed by `tsuki serve`: runs a dream on the live serving engine.
+fn hosted_dream_job(
+    engine: &mut smalltide_model_qwen4::engine::Qwen4Engine<smalltide_backend_cuda::CudaBackend>,
+    body: &str,
+) -> String {
+    let fail = |msg: String| serde_json::json!({ "ok": false, "error": msg }).to_string();
+    let v: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("invalid json: {e}")),
+    };
+    let Some(da) = v.get("tsuki_dream") else {
+        return fail("expected {\"tsuki_dream\": <dream args>}".to_string());
+    };
+    let mut args: DreamArgs = match serde_json::from_value(da.clone()) {
+        Ok(a) => a,
+        Err(e) => return fail(format!("dream args do not match this tsuki version: {e}")),
+    };
+    match run_dream_qwen4_hosted(&mut args, engine) {
+        Ok(summary) => serde_json::json!({ "ok": true, "summary": summary }).to_string(),
+        Err(e) => {
+            eprintln!("[tsuki] hosted dream failed: {e}");
+            fail(format!("{e}"))
+        }
+    }
+}
+
+/// `tsuki serve <args>`: the SmallTide Qwen4 server (same arguments and `.env` handling as
+/// `smalltide-cli serve`) with Tsuki's dream available on the live engine.
+fn cmd_serve(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if raw.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "tsuki serve — SmallTide Qwen4 server + in-process dreaming\n\n\
+             Takes exactly the arguments of `smalltide-cli serve` (e.g. `tsuki serve .env.qwen4`).\n\
+             `tsuki dream` / `tsuki sleep` then run on this server's own engine: the dense weights, the\n\
+             MoE expert pool and the RAM/NVMe pager are shared, so a dream adds only its statistics\n\
+             (~0.25 GiB) instead of a second copy of the model. Chat requests queue while a dream runs."
+        );
+        return Ok(());
+    }
+    let mut argv = vec!["tsuki".to_string(), "serve".to_string()];
+    argv.extend(raw.iter().cloned());
+    smalltide_cli::serve_qwen4_hosted(argv, Box::new(hosted_dream_job));
+    Ok(())
 }
 use probe_loop::{run_probe_loop, ProbeLoopArgs};
 use scheduler::{
@@ -49,6 +214,7 @@ fn usage() {
            tsuki collect  [OPTIONS]  Collect & RLVR-score G rollouts/task from SmallTide/OpenAI\n  \
            tsuki eval     [OPTIONS]  Deterministic temp=0 evaluation (+ Canary anchor export)\n  \
            tsuki dream    [OPTIONS]  Full-48L Method-B VJP + Woodbury (RLVR, OPSD, or Hybrid)\n  \
+           tsuki serve    [ARGS]     SmallTide Qwen4 server that also hosts dreams on its live engine\n  \
            tsuki sleep    [OPTIONS]  Full overnight cycle: idle-check -> distill -> dream -> gate -> promote\n  \
            tsuki promote  <OVERLAY>  Run Eval Gate, archive version, write morning report & promote\n  \
            tsuki rollback            Atomically roll back overlays/current to previous version\n  \
@@ -250,6 +416,11 @@ fn default_dream_args() -> DreamArgs {
         relay_check_layers: Vec::new(),
         nvfp4_slots: None,
         mxfp8_slots: None,
+        attn_value_targets: false,
+        value_check: 0,
+        expert_vram_mb: 0,
+        expert_ram_mb: 0,
+        server: None,
     }
 }
 
@@ -294,6 +465,17 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                                (per-layer dh) instead of the raw Coda pullback (default: all)\n  \
                        --relay-chunk <N>       Prefill chunk / relay stash rows during Stage 2B (default: 256)\n  \
                        --relay-check <N>       Finite-difference check of the relay on N trajectories, then exit\n  \
+                       --attn-value-targets    (Qwen4, experimental, default off) also update self_attn.v_proj of\n  \
+                                               the 10 QSA layers: v_proj is solved first, o_proj on the residual\n  \
+                       --value-check <N>       With --attn-value-targets: numeric check of the v_proj update on N\n  \
+                                               trajectories (cosine to the local gradient + finite differences), then exit\n  \
+                       --expert-vram-mb <N>    (Qwen4) cap the VRAM-resident expert pool to N MiB; the rest streams\n  \
+                                               from RAM / NVMe (default: 0 = auto-fit). Emulates a small-VRAM GPU\n  \
+                       --expert-ram-mb <N>     (Qwen4) Tier-1 RAM budget for paged experts in MiB (default: engine default)\n  \
+                       --server <URL|auto|none> (Qwen4) Dream on a running `tsuki serve` server's own engine\n  \
+                                               (shared weights + expert pool + pager, ~0.25 GiB extra). auto (default):\n  \
+                                               use TSUKI_SERVER or http://127.0.0.1:8001 if it serves this model,\n  \
+                                               else standalone; none: always standalone (second model copy)\n  \
                        --relay-check-dirs <K>  Random probes per layer for the check (default: 32)\n  \
                        --relay-check-layers a,b,..  Logical layers (0..47) to check\n  \
                        --kl-floor-diag         Canary KL at exactly zero update, then exit\n  \
@@ -331,6 +513,11 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--critic-kappa" => args.critic_kappa = next_arg(raw, &mut i, k).parse()?,
             "--relay" => args.relay = next_arg(raw, &mut i, k),
             "--relay-chunk" => args.relay_chunk = next_arg(raw, &mut i, k).parse()?,
+            "--attn-value-targets" => args.attn_value_targets = true,
+            "--value-check" => args.value_check = next_arg(raw, &mut i, k).parse()?,
+            "--expert-vram-mb" => args.expert_vram_mb = next_arg(raw, &mut i, k).parse()?,
+            "--expert-ram-mb" => args.expert_ram_mb = next_arg(raw, &mut i, k).parse()?,
+            "--server" => args.server = Some(next_arg(raw, &mut i, k)),
             "--relay-check" => args.relay_check = next_arg(raw, &mut i, k).parse()?,
             "--relay-check-dirs" => args.relay_check_dirs = next_arg(raw, &mut i, k).parse()?,
             "--relay-check-layers" => {
@@ -547,6 +734,10 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             );
             return Ok(());
         }
+        if dream_args.server.is_none() && probe_dream_host(&collect_args.base_url).is_some() {
+            // The server we collect from can host the dream on its own engine: no second model copy.
+            dream_args.server = Some(collect_args.base_url.clone());
+        }
         run_dream_auto(&dream_args)?;
         if auto_promote {
             let entry = promote_candidate(&dream_args.out_overlay, None, None, None, &gate_cfg)?;
@@ -583,6 +774,10 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     run_collect(&collect_args)?;
+    if dream_args.server.is_none() && probe_dream_host(&collect_args.base_url).is_some() {
+        // The server we collect from can host the dream on its own engine: no second model copy.
+        dream_args.server = Some(collect_args.base_url.clone());
+    }
     run_dream_auto(&dream_args)?;
     if auto_promote {
         let entry = promote_candidate(&dream_args.out_overlay, None, None, None, &gate_cfg)?;
@@ -742,6 +937,7 @@ fn main() {
         "collect" => cmd_collect(&raw[1..]),
         "eval" => cmd_eval(&raw[1..]),
         "dream" => cmd_dream(&raw[1..]),
+        "serve" => cmd_serve(&raw[1..]),
         "promote" => cmd_promote(&raw[1..]),
         "rollback" => {
             let mut base_url = "http://127.0.0.1:8001".to_string();

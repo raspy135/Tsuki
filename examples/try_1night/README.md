@@ -43,10 +43,12 @@ chmod +x install.sh && ./install.sh --no-schedule --no-env-patch
 
 ```bash
 cd ../smalltide
+# `tsuki serve` is the SmallTide server plus the endpoint that lets the dream run inside it
+# (same .env presets as `smalltide-cli serve`; run it from the SmallTide folder).
 # Linux / DGX Spark example:
-./target/release/smalltide-cli serve .env.qwen4.dgx-spark
+../tsuki/target/release/tsuki serve .env.qwen4.dgx-spark
 # Windows example:
-# .\target\release\smalltide-cli.exe serve .env.qwen4.rtx-pro-6000
+# ..\tsuki\target\release\tsuki.exe serve .env.qwen4.rtx-pro-6000
 ```
 
 ---
@@ -101,4 +103,4 @@ All task files are included directly in this repository — zero external downlo
 | `tasks/specialist_train.jsonl` / `specialist_test32.jsonl` | `24` / `32` | Compact specialist coding & tool-use train/test split |
 | `tasks/scale100_train.jsonl` / `scale100_test.jsonl` | `95` / `48` | Full published Code + Tool-Schema RLVR train/unseen-test benchmark |
 
-> **Tip (Low-VRAM 16–24 GB GPUs):** On GPUs without enough headroom to run `tsuki dream` alongside a live SmallTide server, simply stop SmallTide after Step 3 (`tsuki collect`), run `tsuki dream`, and restart SmallTide with `--overlay runs/try_1night/overlay.safetensors` before Step 6!
+> **Low-VRAM GPUs (16–24 GB):** with the server started by `tsuki serve`, the dream runs inside it on the model that is already loaded (`+242–274 MiB`, no second copy), so nothing has to be stopped. If the server was started with plain `smalltide-cli serve`, the dream loads its own copy of the model: stop SmallTide after Step 3 (`tsuki collect`), run `tsuki dream`, and restart SmallTide with `--overlay runs/try_1night/overlay.safetensors` before Step 6.

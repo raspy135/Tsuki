@@ -40,6 +40,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct DreamArgs {
     pub model_dir: PathBuf,
     pub rollouts_jsonl: PathBuf,
@@ -98,6 +99,22 @@ pub struct DreamArgs {
     pub relay_check_layers: Vec<usize>,
     pub nvfp4_slots: Option<usize>,
     pub mxfp8_slots: Option<usize>,
+    /// Qwen4 only, experimental, default off: also update `self_attn.v_proj` of the 10 QSA layers
+    /// (attention pattern held fixed; `v_proj` is solved first, `o_proj` on the residual).
+    pub attn_value_targets: bool,
+    /// > 0 (with `attn_value_targets`): numeric check of the `v_proj` update on this many
+    /// trajectories (cosine to the exact local gradient + finite differences), then exit.
+    pub value_check: usize,
+    /// Qwen4 only: cap the VRAM-resident NVFP4 expert pool (MiB); the rest streams from RAM / NVMe.
+    /// `0` (default) = auto-fit as before. Used to emulate a small-VRAM GPU.
+    pub expert_vram_mb: usize,
+    /// Qwen4 only: Tier-1 RAM budget for experts (MiB) when the pool is capped. `0` = engine default.
+    pub expert_ram_mb: usize,
+    /// (Qwen4) Where to dream: `None`/`"auto"` = on a running `tsuki serve` server at the default
+    /// URL if it serves this model (no second model copy), else standalone; a URL = that server;
+    /// `"none"` = always standalone (own engine in this process).
+    #[serde(default)]
+    pub server: Option<String>,
 }
 
 struct PreparedSeq {
@@ -1326,8 +1343,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 TargetRole::WoUd => 0,
                 TargetRole::GateAttn => 1,
                 TargetRole::Router => 2,
-            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
-                TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
+            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
+                TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
             };
             ctx.phys_targets[ts.ip].push(GpuTargetSlot {
                 role: role_u8,
@@ -2243,7 +2260,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => 0,
             TargetRole::GateAttn => 1,
             TargetRole::Router => 2,
-            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
+            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
         };
         if let Some(slot) = gpu_ctx.phys_targets[ts.ip].iter_mut().find(|s| s.role == role_u8) {
             slot.rank = ka;
@@ -2368,7 +2385,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => pm.wo_norm,
             TargetRole::GateAttn => pm.gate_norm,
             TargetRole::Router => pm.router_norm,
-            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
+            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
         };
         let bn = l2_norm(&b);
         if bn > 1e-8 && w_norm > 1e-8 {
@@ -2430,7 +2447,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => lora_wo[ad.layer_idx] = Some(mat),
             TargetRole::GateAttn => lora_gate[ad.layer_idx] = Some(mat),
             TargetRole::Router => lora_router[ad.layer_idx] = Some(mat),
-            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown => unreachable!(),
+            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
         }
     }
     let d_z_lora = backend.alloc_device(max_chunk * args.rank.max(16) * 4)?;
