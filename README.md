@@ -308,7 +308,8 @@ TSUKI_DREAM_AT=02:30
 .\target\release\tsuki.exe skills show
 .\target\release\tsuki.exe skills consolidate --base-url http://127.0.0.1:8001 --model qwen4-35b-a3b
 
-# Atomically roll back to the previous overlay version (14-generation history)
+# Go back to the overlay that was active before the current one was promoted
+# (or to the base model if there was none). Run it again to go back one more.
 .\target\release\tsuki.exe rollback
 
 # Nightly dream: started by the proxy (TSUKI_DREAM_AT / TSUKI_IDLE_MINS in tsuki.env).
@@ -398,7 +399,8 @@ Or copy it to `overlays\current\overlay.safetensors` to use `--overlay auto`.
    - **Stage 2B**: Exact per-layer Token-Local VJP (cuts $O(T^2)$ attention backward; keeps exact Shared Expert + NVFP4 Top-8 MoE + Hyper-Connection VJP) + closed-form Woodbury solve + Eckart-Young SVD rank compression.
    - **Stage 3 & 4**: Symmetric 8-block Equal-KL Method X QP + Hard Canary KL Ray Line Search + Live-Route MoE Audit.
 3. **Versioned Overlay Store & Eval Gate (`store.rs`, `overlay.rs`)**:
-   - Automatic KL / regression gating, configurable Eckart-Young SVD stacking cap (`--max-stacked-rank 64` default `≤ 32 MB`, or `128`/`256`/`0`=uncapped), 14-generation auto-rotation, Markdown morning reports (`reports/<version>.md`), and instant atomic `tsuki rollback`.
+   - Automatic gating: every promotion records each check as passed, failed or skipped, and the morning report lists them. The nightly cycle checks the dream's own numbers (a KL-safe step was found, the gain on the night's episodes is positive, the BF16 serve-time audit is within budget); the held-out regression check runs only when you give `tsuki promote` both result files (`--base-eval-jsonl`, `--cand-eval-jsonl`) and is reported as skipped otherwise. An overlay without a readable `summary.json` is rejected unless you pass `--force`.
+   - Configurable Eckart-Young SVD stacking cap (`--max-stacked-rank 64` default `≤ 32 MB`, or `128`/`256`/`0`=uncapped), 14-generation auto-rotation, Markdown morning reports (`reports/<version>.md`), and instant atomic `tsuki rollback`.
 
 ### Why Extra VRAM Is $O(1)$ in Dataset Token Count $N$
 

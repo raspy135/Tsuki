@@ -245,6 +245,11 @@ pub fn uninstall_windows_schedule(task_name: &str) -> Result<(), Box<dyn std::er
     }
 }
 
+/// The overlay path as the server must be given it: absolute, whatever folder `tsuki` runs in.
+pub fn absolute_overlay_path(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 /// Calls SmallTide's `POST /v1/overlay/reload` endpoint to hot-swap the active BF16/FP8 overlay
 /// directly on GPU (~4–5s, zero downtime, zero MoE expert cache eviction, flushes stale KV cache).
 /// Returns `Ok(true)` if the live server confirmed the reload, `Ok(false)` if skipped/unavailable.
@@ -253,6 +258,10 @@ pub fn hot_reload_server_overlay(
     active_overlay: Option<&Path>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let url = format!("{}/v1/overlay/reload", base_url.trim_end_matches('/'));
+    // The server resolves the path in its own working directory, which is rarely this one, and a
+    // path it cannot find means "no overlay" to it. So the path is always sent absolute.
+    let active_overlay: Option<PathBuf> = active_overlay.map(absolute_overlay_path);
+    let active_overlay = active_overlay.as_deref();
     let body = match active_overlay {
         Some(p) => serde_json::json!({ "overlay_path": p.display().to_string() }),
         None => serde_json::json!({ "overlay_path": serde_json::Value::Null }),
@@ -272,6 +281,16 @@ pub fn hot_reload_server_overlay(
                     let applied = v.get("applied").and_then(|x| x.as_u64()).unwrap_or(0);
                     let total = v.get("total_keys").and_then(|x| x.as_u64()).unwrap_or(0);
                     let ms = v.get("elapsed_ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    if active_overlay.is_some() && applied == 0 {
+                        // The server answers "ok" when it finds no overlay file and loads the base
+                        // weights instead (a server on another machine, or one that cannot read the
+                        // path). That is not a successful reload of the new overlay.
+                        eprintln!(
+                            "[tsuki-reload] WARNING: the server at {base_url} applied no overlay weights, so it is now running the BASE model. It could not load {}. Restart the server with SMALLTIDE_OVERLAY set to that file.",
+                            active_overlay.map(|p| p.display().to_string()).unwrap_or_default()
+                        );
+                        return Ok(false);
+                    }
                     println!(
                         "[tsuki-reload] Live SmallTide hot-reloaded {applied}/{total} LoRA deltas in {ms:.0} ms (0 downtime)!"
                     );
@@ -302,5 +321,19 @@ pub fn hot_reload_server_overlay(
             eprintln!("[tsuki-reload] Could not reach {url} ({e}); overlay is saved on disk for next startup.");
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_overlay_path_sent_to_the_server_is_absolute() {
+        let p = absolute_overlay_path(Path::new("overlays/current/overlay.safetensors"));
+        assert!(p.is_absolute(), "{}", p.display());
+        assert!(p.ends_with("overlays/current/overlay.safetensors"));
+        // An absolute path is left as it is.
+        assert_eq!(absolute_overlay_path(&p), p);
     }
 }

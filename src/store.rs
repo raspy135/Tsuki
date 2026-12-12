@@ -15,8 +15,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionEntry {
@@ -31,6 +32,19 @@ pub struct VersionEntry {
     pub canary_kl: Option<f64>,
     pub bf16_within_kl: Option<bool>,
     pub note: String,
+    /// What the gate checked for this version. Absent in entries written by older versions.
+    #[serde(default)]
+    pub checks: Vec<GateCheck>,
+}
+
+/// One gate check and what happened to it. A check that could not run is `skipped`; it is
+/// never reported as passed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GateCheck {
+    pub name: String,
+    /// `passed`, `failed` or `skipped`
+    pub status: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -75,6 +89,7 @@ pub struct GateVerdict {
     pub canary_kl: Option<f64>,
     pub bf16_within_kl: Option<bool>,
     pub block_lines: Vec<String>,
+    pub checks: Vec<GateCheck>,
 }
 
 /// Zero-dependency UTC timestamp formatting (`YYYY-MM-DD_HHMMSS` and ISO-8601).
@@ -102,6 +117,75 @@ pub fn utc_now_strings() -> (String, String) {
         format!("{yr:04}-{m:02}-{d:02}_{hh:02}{mm:02}{ss:02}"),
         format!("{yr:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"),
     )
+}
+
+/// Held while the store is read, changed and written back, so two `tsuki` processes (a nightly
+/// promotion and a manual one, say) cannot both start from the same `active.json`.
+struct StoreLock {
+    path: PathBuf,
+}
+
+impl StoreLock {
+    fn acquire(overlays_root: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        fs::create_dir_all(overlays_root)?;
+        let path = overlays_root.join("store.lock");
+        let t0 = Instant::now();
+        loop {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // A promotion takes seconds: a lock this old was left by a process that died.
+                    let stale = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map_or(false, |d| d > Duration::from_secs(300));
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if t0.elapsed() > Duration::from_secs(60) {
+                        return Err(format!(
+                            "The overlay store is in use by another tsuki process ({}). Remove that file if no other tsuki is running.",
+                            path.display()
+                        )
+                        .into());
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Creates a new, empty directory for a version. The time-based id has one-second precision,
+/// so a second promotion in the same second gets a suffix instead of the first one's directory.
+fn create_version_dir(overlays_root: &Path, base_id: &str) -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
+    fs::create_dir_all(overlays_root)?;
+    for n in 1..=999 {
+        let id = if n == 1 { base_id.to_string() } else { format!("{base_id}-{n}") };
+        let dir = overlays_root.join(&id);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(format!("Could not create a version directory for {base_id} under {}", overlays_root.display()).into())
+}
+
+fn is_promoted(e: &VersionEntry) -> bool {
+    e.verdict == "PROMOTED" || e.verdict == "MANUAL"
 }
 
 fn load_state(overlays_root: &Path) -> ActiveStoreState {
@@ -172,15 +256,23 @@ pub fn evaluate_gate(
     cand_eval_jsonl: Option<&Path>,
     cfg: &GateConfig,
 ) -> GateVerdict {
+    let mut checks: Vec<GateCheck> = Vec::new();
+    let mut add = |name: &str, status: &str, detail: String| {
+        checks.push(GateCheck { name: name.into(), status: status.into(), detail });
+    };
+
     if !overlay_path.exists() {
+        let reason = format!("Overlay file does not exist: {}", overlay_path.display());
+        add("Overlay file", "failed", reason.clone());
         return GateVerdict {
             passed: false,
-            reason: format!("Overlay file does not exist: {}", overlay_path.display()),
+            reason,
             best_tau: None,
             best_surr: None,
             canary_kl: None,
             bf16_within_kl: None,
             block_lines: Vec::new(),
+            checks,
         };
     }
 
@@ -189,9 +281,9 @@ pub fn evaluate_gate(
     let mut canary_kl = None;
     let mut bf16_within_kl = None;
     let mut block_lines = Vec::new();
-    let mut failures: Vec<String> = Vec::new();
 
-    // Auto-discover summary JSON beside overlay (`tsuki_rust_summary.json` or `summary.json`)
+    // The dream's own summary: named on the command line, or found beside the overlay
+    // (`tsuki_rust_summary.json` or `summary.json`).
     let inferred_summary = overlay_path.parent().and_then(|p| {
         let a = p.join("tsuki_rust_summary.json");
         if a.exists() {
@@ -201,72 +293,137 @@ pub fn evaluate_gate(
             if b.exists() { Some(b) } else { None }
         }
     });
-    let sum_path = summary_json
-        .map(|p| p.to_path_buf())
-        .or(inferred_summary);
+    let sum_path = summary_json.map(|p| p.to_path_buf()).or(inferred_summary);
 
-    if let Some(sp) = sum_path {
-        if let Ok(raw) = fs::read_to_string(&sp) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                best_tau = v.get("best_tau").and_then(|x| x.as_f64());
-                best_surr = v.get("best_surr").and_then(|x| x.as_f64());
-                canary_kl = v.get("canary_k3_kl").and_then(|x| x.as_f64());
-                bf16_within_kl = v
-                    .get("audit_bf16_bake")
-                    .and_then(|b| b.get("within_kl"))
-                    .and_then(|x| x.as_bool());
-
-                if best_tau.unwrap_or(0.0) <= 0.0 {
-                    failures.push("best_tau == 0 (no valid KL-safe step found)".into());
+    // Without a readable summary nothing is known about how the overlay was made, so that is a
+    // failure (only `--force` promotes such an overlay), not a set of checks that quietly pass.
+    let summary: Option<Value> = match &sum_path {
+        Some(sp) => {
+            let parsed = fs::read_to_string(sp)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(v) => {
+                    add("Dream summary", "passed", format!("read {}", sp.display()));
+                    Some(v)
                 }
-                if best_surr.unwrap_or(0.0) <= 0.0 {
-                    failures.push(format!("best_surr <= 0 ({:?})", best_surr));
-                }
-                if bf16_within_kl == Some(false) {
-                    failures.push("BF16-baked serve-time audit exceeded Canary KL budget".into());
-                }
-                if let Some(blks) = v.get("blocks").and_then(|x| x.as_array()) {
-                    for b in blks {
-                        let name = b.get("block").and_then(|x| x.as_str()).unwrap_or("?");
-                        let share = b.get("kl_share_pct").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        let snr = b.get("fisher_snr").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        let sc = b.get("final_scale").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        block_lines.push(format!(
-                            "| `{name}` | {share:5.1}% | {snr:+.4} | {sc:.4} |"
-                        ));
-                    }
+                Err(e) => {
+                    add("Dream summary", "failed", format!("{} could not be read: {e}", sp.display()));
+                    None
                 }
             }
         }
-    }
+        None => {
+            add(
+                "Dream summary",
+                "failed",
+                "no summary.json beside the overlay, so the dream's own checks are unknown".into(),
+            );
+            None
+        }
+    };
 
-    // Optional held-out regression gate (never promote a model that regresses on held-out tasks!)
-    if let (Some(bp), Some(cp)) = (base_eval_jsonl, cand_eval_jsonl) {
-        match (score_eval_jsonl(bp), score_eval_jsonl(cp)) {
-            (Some((b_rate, b_n, b_loops)), Some((c_rate, c_n, c_loops))) => {
-                let diff = c_rate - b_rate;
-                if diff < -cfg.max_regression {
-                    failures.push(format!(
-                        "Held-out regression: cand={:.1}% ({c_n}) vs base={:.1}% ({b_n}) (diff={:+.2}% < -{:.2}%)",
-                        c_rate * 100.0,
-                        b_rate * 100.0,
-                        diff * 100.0,
-                        cfg.max_regression * 100.0
+    match &summary {
+        Some(v) => {
+            best_tau = v.get("best_tau").and_then(|x| x.as_f64());
+            best_surr = v.get("best_surr").and_then(|x| x.as_f64());
+            canary_kl = v.get("canary_k3_kl").and_then(|x| x.as_f64());
+            bf16_within_kl = v
+                .get("audit_bf16_bake")
+                .and_then(|b| b.get("within_kl"))
+                .and_then(|x| x.as_bool());
+
+            match best_tau {
+                Some(t) if t > 0.0 => add("KL-safe step found", "passed", format!("tau = {t:.3}")),
+                Some(_) => add("KL-safe step found", "failed", "best_tau == 0 (no valid KL-safe step found)".into()),
+                None => add("KL-safe step found", "failed", "the summary has no best_tau".into()),
+            }
+            match best_surr {
+                Some(g) if g > 0.0 => add("Gain on the training episodes", "passed", format!("{g:+.6}")),
+                other => add("Gain on the training episodes", "failed", format!("best_surr <= 0 ({other:?})")),
+            }
+            match bf16_within_kl {
+                Some(true) => add("BF16 serve-time audit", "passed", "within the Canary KL budget".into()),
+                Some(false) => add(
+                    "BF16 serve-time audit",
+                    "failed",
+                    "BF16-baked serve-time audit exceeded Canary KL budget".into(),
+                ),
+                None => add("BF16 serve-time audit", "skipped", "the dream wrote no BF16 serve-time audit".into()),
+            }
+            if let Some(blks) = v.get("blocks").and_then(|x| x.as_array()) {
+                for b in blks {
+                    let name = b.get("block").and_then(|x| x.as_str()).unwrap_or("?");
+                    let share = b.get("kl_share_pct").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let snr = b.get("fisher_snr").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let sc = b.get("final_scale").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    block_lines.push(format!(
+                        "| `{name}` | {share:5.1}% | {snr:+.4} | {sc:.4} |"
                     ));
                 }
-                if c_loops > b_loops {
-                    failures.push(format!("Loop regression: cand loops={c_loops} > base loops={b_loops}"));
-                }
             }
-            _ => {
-                failures.push("Could not parse held-out eval JSONL for regression gate".into());
+        }
+        None => {
+            for name in ["KL-safe step found", "Gain on the training episodes", "BF16 serve-time audit"] {
+                add(name, "skipped", "no readable dream summary".into());
             }
         }
     }
 
+    // Held-out regression gate (never promote a model that regresses on held-out tasks!). It runs
+    // only when both result files are given; the nightly cycle gives none, and says so.
+    match (base_eval_jsonl, cand_eval_jsonl) {
+        (Some(bp), Some(cp)) => match (score_eval_jsonl(bp), score_eval_jsonl(cp)) {
+            (Some((b_rate, b_n, b_loops)), Some((c_rate, c_n, c_loops))) => {
+                let diff = c_rate - b_rate;
+                let numbers = format!(
+                    "cand={:.1}% ({c_n}) vs base={:.1}% ({b_n}) (diff={:+.2}%, limit -{:.2}%)",
+                    c_rate * 100.0,
+                    b_rate * 100.0,
+                    diff * 100.0,
+                    cfg.max_regression * 100.0
+                );
+                if diff < -cfg.max_regression {
+                    add("Held-out regression", "failed", format!("Held-out regression: {numbers}"));
+                } else {
+                    add("Held-out regression", "passed", numbers);
+                }
+                if c_loops > b_loops {
+                    add(
+                        "Held-out loops",
+                        "failed",
+                        format!("Loop regression: cand loops={c_loops} > base loops={b_loops}"),
+                    );
+                } else {
+                    add("Held-out loops", "passed", format!("cand loops={c_loops}, base loops={b_loops}"));
+                }
+            }
+            _ => add(
+                "Held-out regression",
+                "failed",
+                "Could not parse held-out eval JSONL for regression gate".into(),
+            ),
+        },
+        (None, None) => add("Held-out regression", "skipped", "no held-out results were given".into()),
+        _ => add(
+            "Held-out regression",
+            "failed",
+            "needs both the base and the candidate held-out results; only one was given".into(),
+        ),
+    }
+
+    let names = |status: &str| -> Vec<String> {
+        checks.iter().filter(|c| c.status == status).map(|c| c.name.to_lowercase()).collect()
+    };
+    let failures: Vec<String> = checks.iter().filter(|c| c.status == "failed").map(|c| c.detail.clone()).collect();
     let passed = cfg.force || failures.is_empty();
     let reason = if failures.is_empty() {
-        "All KL, BF16-parity, and regression gates passed".to_string()
+        let skipped = names("skipped");
+        if skipped.is_empty() {
+            format!("Passed: {}", names("passed").join(", "))
+        } else {
+            format!("Passed: {}. Not checked: {}", names("passed").join(", "), skipped.join(", "))
+        }
     } else if cfg.force {
         format!("FORCED promote despite: {}", failures.join("; "))
     } else {
@@ -281,6 +438,7 @@ pub fn evaluate_gate(
         canary_kl,
         bf16_within_kl,
         block_lines,
+        checks,
     }
 }
 
@@ -292,8 +450,16 @@ pub fn promote_candidate(
     cand_eval_jsonl: Option<&Path>,
     cfg: &GateConfig,
 ) -> Result<VersionEntry, Box<dyn std::error::Error>> {
-    let (ver_id, iso_utc) = utc_now_strings();
+    // Paths recorded in the store are absolute, so they mean the same from any working directory
+    // (and to the server, which is told where the active overlay is).
+    let cfg = &GateConfig {
+        overlays_root: std::path::absolute(&cfg.overlays_root).unwrap_or_else(|_| cfg.overlays_root.clone()),
+        ..cfg.clone()
+    };
+    let _lock = StoreLock::acquire(&cfg.overlays_root)?;
+    let (base_id, iso_utc) = utc_now_strings();
     let mut state = load_state(&cfg.overlays_root);
+    // The version that is active right now: `tsuki rollback` from the new version returns to it.
     let parent_ver = state.current_version.clone();
 
     let verdict = evaluate_gate(
@@ -304,8 +470,7 @@ pub fn promote_candidate(
         cfg,
     );
 
-    let ver_dir = cfg.overlays_root.join(&ver_id);
-    fs::create_dir_all(&ver_dir)?;
+    let (ver_id, ver_dir) = create_version_dir(&cfg.overlays_root, &base_id)?;
     let stored_overlay = ver_dir.join("overlay.safetensors");
     if candidate_overlay.exists() {
         fs::copy(candidate_overlay, &stored_overlay)?;
@@ -341,6 +506,7 @@ pub fn promote_candidate(
         canary_kl: verdict.canary_kl,
         bf16_within_kl: verdict.bf16_within_kl,
         note: cfg.note.clone(),
+        checks: verdict.checks.clone(),
     };
 
     fs::write(
@@ -374,6 +540,14 @@ pub fn promote_candidate(
     if !cfg.note.is_empty() {
         rep.push_str(&format!("- **Note**: {}\n", cfg.note));
     }
+    if !verdict.checks.is_empty() {
+        rep.push_str("\n## What Was Checked\n\n");
+        rep.push_str("| Check | Result | Detail |\n");
+        rep.push_str("| :--- | :--- | :--- |\n");
+        for c in &verdict.checks {
+            rep.push_str(&format!("| {} | **{}** | {} |\n", c.name, c.status, c.detail.replace('|', "/")));
+        }
+    }
     if !verdict.block_lines.is_empty() {
         rep.push_str("\n## Full-48L Depth Allocation\n\n");
         rep.push_str("| Depth Block | KL Share | Fisher SNR | Final Scale |\n");
@@ -402,9 +576,20 @@ pub fn promote_candidate(
     if cfg.max_keep_versions > 0 && state.history.len() > cfg.max_keep_versions {
         let keep_from = state.history.len() - cfg.max_keep_versions;
         let active_id = state.current_version.clone();
+        // The version `tsuki rollback` would restore is kept too, however old it is.
+        let rollback_id = active_id.as_deref().and_then(|a| {
+            state
+                .history
+                .iter()
+                .rev()
+                .find(|e| e.version_id == a && is_promoted(e))
+                .and_then(|e| e.parent_version.clone())
+        });
         let mut pruned = 0usize;
         for old in &state.history[..keep_from] {
-            if active_id.as_deref() == Some(old.version_id.as_str()) {
+            if active_id.as_deref() == Some(old.version_id.as_str())
+                || rollback_id.as_deref() == Some(old.version_id.as_str())
+            {
                 continue;
             }
             let old_dir = cfg.overlays_root.join(&old.version_id);
@@ -440,30 +625,37 @@ pub fn promote_candidate(
     Ok(entry)
 }
 
-/// Atomically rolls back `overlays/current/overlay.safetensors` to the previous promoted version.
+/// Atomically rolls back `overlays/current/overlay.safetensors` to the version that was active
+/// before the current one was promoted (its recorded `parent_version`), or to the base model when
+/// the current version was promoted on top of the base.
+///
+/// The parent is not always the previous entry in the history: after "promote A, promote B,
+/// roll back to A, promote C", C's parent is A, and rolling C back must restore A, not B.
 pub fn rollback_overlay(overlays_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let overlays_root = &std::path::absolute(overlays_root).unwrap_or_else(|_| overlays_root.to_path_buf());
+    let _lock = StoreLock::acquire(overlays_root)?;
     let mut state = load_state(overlays_root);
     let cur = state.current_version.clone();
-    let promoted: Vec<&VersionEntry> = state
+    let Some(cur_id) = cur.clone() else {
+        return Err("No active overlay to roll back from: the base model is already active.".into());
+    };
+    let cur_entry = state
         .history
         .iter()
-        .filter(|e| e.verdict == "PROMOTED" || e.verdict == "MANUAL")
-        .collect();
-
-    if promoted.is_empty() {
-        return Err("No promoted overlays in history to roll back from.".into());
-    }
-
-    // Find the promoted version strictly before `current_version`
-    let prev = if let Some(ref cid) = cur {
-        promoted
-            .iter()
-            .rev()
-            .skip_while(|e| e.version_id != *cid)
-            .nth(1)
-            .copied()
-    } else {
-        promoted.last().copied()
+        .rev()
+        .find(|e| e.version_id == cur_id && is_promoted(e))
+        .ok_or_else(|| format!("The active version {cur_id} is not in the promotion history."))?;
+    let prev: Option<VersionEntry> = match &cur_entry.parent_version {
+        None => None,
+        Some(pid) => Some(
+            state
+                .history
+                .iter()
+                .rev()
+                .find(|e| e.version_id == *pid && is_promoted(e))
+                .cloned()
+                .ok_or_else(|| format!("The version {pid} that was active before {cur_id} is not in the promotion history."))?,
+        ),
     };
 
     let (_, iso_utc) = utc_now_strings();
@@ -471,9 +663,17 @@ pub fn rollback_overlay(overlays_root: &Path) -> Result<(), Box<dyn std::error::
 
     match prev {
         Some(target) => {
-            let src = PathBuf::from(&target.overlay_path);
+            // The archive lives in this store under the version's id; the recorded path is the
+            // fallback (a store that was moved still rolls back).
+            let in_store = overlays_root.join(&target.version_id).join("overlay.safetensors");
+            let src = if in_store.exists() { in_store } else { PathBuf::from(&target.overlay_path) };
             if !src.exists() {
-                return Err(format!("Previous overlay missing: {}", src.display()).into());
+                return Err(format!(
+                    "The overlay of version {} is gone ({}); old versions are removed as new ones are kept.",
+                    target.version_id,
+                    src.display()
+                )
+                .into());
             }
             let cur_path = atomic_copy_overlay(&src, &cur_dir)?;
             let prev_id = target.version_id.clone();
@@ -561,4 +761,290 @@ pub fn print_store_status(
     }
     let _ = json!({}); // keep serde_json import clean
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// A fresh folder under the system temp directory, removed when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tsuki_store_test_{}_{}_{}",
+                name,
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn cfg(&self) -> GateConfig {
+            GateConfig {
+                overlays_root: self.0.join("overlays"),
+                reports_dir: self.0.join("reports"),
+                skills_dir: self.0.join("skills"),
+                ..GateConfig::default()
+            }
+        }
+
+        /// A candidate overlay whose bytes are `content`, with a summary that passes the gate.
+        fn candidate(&self, name: &str, content: &str) -> PathBuf {
+            let dir = self.0.join("cand").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let overlay = dir.join("overlay.safetensors");
+            fs::write(&overlay, content).unwrap();
+            fs::write(dir.join("summary.json"), GOOD_SUMMARY).unwrap();
+            overlay
+        }
+
+        fn active_bytes(&self) -> Option<String> {
+            fs::read_to_string(self.0.join("overlays").join("current").join("overlay.safetensors")).ok()
+        }
+
+        fn active_version(&self) -> Option<String> {
+            load_state(&self.0.join("overlays")).current_version
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const GOOD_SUMMARY: &str =
+        r#"{"best_tau": 1.0, "best_surr": 0.02, "canary_k3_kl": 0.003, "audit_bf16_bake": {"within_kl": true}}"#;
+
+    fn status_of<'a>(checks: &'a [GateCheck], name: &str) -> &'a str {
+        checks
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.status.as_str())
+            .unwrap_or_else(|| panic!("no check named {name}"))
+    }
+
+    #[test]
+    fn rollback_follows_the_recorded_parent() {
+        // Promote A, promote B, roll back to A, promote C. Rolling C back must restore A (the
+        // version that was active before C), not B (the entry before C in the history).
+        let s = Scratch::new("rollback_parent");
+        let cfg = s.cfg();
+        let a = promote_candidate(&s.candidate("a", "overlay A"), None, None, None, &cfg).unwrap();
+        let b = promote_candidate(&s.candidate("b", "overlay B"), None, None, None, &cfg).unwrap();
+        assert_eq!(b.parent_version.as_deref(), Some(a.version_id.as_str()));
+        assert_eq!(s.active_bytes().as_deref(), Some("overlay B"));
+
+        rollback_overlay(&cfg.overlays_root).unwrap();
+        assert_eq!(s.active_version(), Some(a.version_id.clone()));
+        assert_eq!(s.active_bytes().as_deref(), Some("overlay A"));
+
+        let c = promote_candidate(&s.candidate("c", "overlay C"), None, None, None, &cfg).unwrap();
+        assert_eq!(c.parent_version.as_deref(), Some(a.version_id.as_str()));
+        assert_eq!(s.active_bytes().as_deref(), Some("overlay C"));
+
+        rollback_overlay(&cfg.overlays_root).unwrap();
+        assert_eq!(s.active_version(), Some(a.version_id.clone()));
+        assert_eq!(s.active_bytes().as_deref(), Some("overlay A"));
+
+        // A was promoted on top of the base model, so one more rollback removes the overlay.
+        rollback_overlay(&cfg.overlays_root).unwrap();
+        assert_eq!(s.active_version(), None);
+        assert_eq!(s.active_bytes(), None);
+        assert!(rollback_overlay(&cfg.overlays_root).is_err());
+    }
+
+    #[test]
+    fn a_rejected_candidate_leaves_the_active_overlay_alone() {
+        let s = Scratch::new("rejected");
+        let cfg = s.cfg();
+        let a = promote_candidate(&s.candidate("a", "overlay A"), None, None, None, &cfg).unwrap();
+        let bad = s.candidate("bad", "overlay BAD");
+        fs::write(bad.with_file_name("summary.json"), r#"{"best_tau": 0.0, "best_surr": 0.0}"#).unwrap();
+        let r = promote_candidate(&bad, None, None, None, &cfg).unwrap();
+        assert_eq!(r.verdict, "REJECTED");
+        assert_eq!(s.active_version(), Some(a.version_id));
+        assert_eq!(s.active_bytes().as_deref(), Some("overlay A"));
+    }
+
+    #[test]
+    fn a_summary_that_cannot_be_read_is_a_failure() {
+        let s = Scratch::new("bad_summary");
+        let cfg = s.cfg();
+        let overlay = s.candidate("x", "overlay X");
+
+        // Malformed JSON beside the overlay.
+        fs::write(overlay.with_file_name("summary.json"), "{ not json").unwrap();
+        let v = evaluate_gate(&overlay, None, None, None, &cfg);
+        assert!(!v.passed);
+        assert_eq!(status_of(&v.checks, "Dream summary"), "failed");
+        assert_eq!(status_of(&v.checks, "KL-safe step found"), "skipped");
+        assert!(!v.reason.contains("passed"), "reason: {}", v.reason);
+
+        // A summary named on the command line that does not exist.
+        let missing = s.0.join("nowhere.json");
+        let v = evaluate_gate(&overlay, Some(&missing), None, None, &cfg);
+        assert!(!v.passed);
+        assert_eq!(status_of(&v.checks, "Dream summary"), "failed");
+
+        // No summary at all.
+        fs::remove_file(overlay.with_file_name("summary.json")).unwrap();
+        let v = evaluate_gate(&overlay, None, None, None, &cfg);
+        assert!(!v.passed);
+        assert_eq!(status_of(&v.checks, "Dream summary"), "failed");
+
+        // `--force` still promotes, and says what it overrode.
+        let forced = GateConfig { force: true, ..s.cfg() };
+        let v = evaluate_gate(&overlay, None, None, None, &forced);
+        assert!(v.passed);
+        assert!(v.reason.starts_with("FORCED"), "reason: {}", v.reason);
+    }
+
+    #[test]
+    fn checks_that_did_not_run_are_reported_as_skipped() {
+        // What the nightly cycle does: a good summary and no held-out results.
+        let s = Scratch::new("skipped");
+        let cfg = s.cfg();
+        let overlay = s.candidate("x", "overlay X");
+        let v = evaluate_gate(&overlay, None, None, None, &cfg);
+        assert!(v.passed);
+        assert_eq!(status_of(&v.checks, "KL-safe step found"), "passed");
+        assert_eq!(status_of(&v.checks, "BF16 serve-time audit"), "passed");
+        assert_eq!(status_of(&v.checks, "Held-out regression"), "skipped");
+        assert!(v.reason.contains("Not checked: held-out regression"), "reason: {}", v.reason);
+
+        // A summary without the BF16 audit: that check is skipped, not passed.
+        fs::write(overlay.with_file_name("summary.json"), r#"{"best_tau": 1.0, "best_surr": 0.02}"#).unwrap();
+        let v = evaluate_gate(&overlay, None, None, None, &cfg);
+        assert!(v.passed);
+        assert_eq!(status_of(&v.checks, "BF16 serve-time audit"), "skipped");
+
+        // The report and the stored entry carry the same list.
+        let e = promote_candidate(&overlay, None, None, None, &cfg).unwrap();
+        assert_eq!(e.checks, v.checks);
+        let report = fs::read_to_string(cfg.reports_dir.join(format!("{}.md", e.version_id))).unwrap();
+        assert!(report.contains("| Held-out regression | **skipped** |"), "report:\n{report}");
+    }
+
+    #[test]
+    fn held_out_results_are_checked_when_given() {
+        let s = Scratch::new("heldout");
+        let cfg = s.cfg();
+        let overlay = s.candidate("x", "overlay X");
+        let base = s.0.join("base.jsonl");
+        let cand = s.0.join("cand.jsonl");
+        fs::write(&base, r#"{"samples": [{"passed": true}, {"passed": true}, {"passed": true}, {"passed": false}]}"#).unwrap();
+
+        fs::write(&cand, r#"{"samples": [{"passed": true}, {"passed": true}, {"passed": true}, {"passed": true}]}"#).unwrap();
+        let v = evaluate_gate(&overlay, None, Some(&base), Some(&cand), &cfg);
+        assert!(v.passed);
+        assert_eq!(status_of(&v.checks, "Held-out regression"), "passed");
+        assert!(!v.reason.contains("Not checked"), "reason: {}", v.reason);
+
+        fs::write(&cand, r#"{"samples": [{"passed": true}, {"passed": false}, {"passed": false}, {"passed": false}]}"#).unwrap();
+        let v = evaluate_gate(&overlay, None, Some(&base), Some(&cand), &cfg);
+        assert!(!v.passed);
+        assert_eq!(status_of(&v.checks, "Held-out regression"), "failed");
+
+        // Only one of the two files: the comparison cannot run, and that is a failure.
+        let v = evaluate_gate(&overlay, None, Some(&base), None, &cfg);
+        assert!(!v.passed);
+    }
+
+    #[test]
+    fn promotions_in_the_same_second_keep_separate_archives() {
+        let s = Scratch::new("same_second");
+        let cfg = s.cfg();
+        // Three promotions in a row take far less than a second each, so at least two share one.
+        let entries: Vec<VersionEntry> = ["one", "two", "three"]
+            .iter()
+            .map(|n| promote_candidate(&s.candidate(n, &format!("overlay {n}")), None, None, None, &cfg).unwrap())
+            .collect();
+        let mut ids: Vec<&str> = entries.iter().map(|e| e.version_id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "version ids must be unique: {entries:?}");
+        for (e, n) in entries.iter().zip(["one", "two", "three"]) {
+            assert_eq!(fs::read_to_string(&e.overlay_path).unwrap(), format!("overlay {n}"));
+        }
+        assert_eq!(load_state(&cfg.overlays_root).history.len(), 3);
+        assert_eq!(s.active_bytes().as_deref(), Some("overlay three"));
+    }
+
+    #[test]
+    fn an_existing_version_directory_is_never_reused() {
+        let s = Scratch::new("version_dir");
+        let root = s.0.join("overlays");
+        let (id1, dir1) = create_version_dir(&root, "2026-01-01_000000").unwrap();
+        fs::write(dir1.join("overlay.safetensors"), "first").unwrap();
+        let (id2, dir2) = create_version_dir(&root, "2026-01-01_000000").unwrap();
+        assert_eq!(id1, "2026-01-01_000000");
+        assert_eq!(id2, "2026-01-01_000000-2");
+        assert_ne!(dir1, dir2);
+        assert_eq!(fs::read_to_string(dir1.join("overlay.safetensors")).unwrap(), "first");
+    }
+
+    #[test]
+    fn concurrent_promotions_keep_every_history_entry() {
+        let s = Scratch::new("concurrent");
+        let cfg = s.cfg();
+        let cands: Vec<PathBuf> = (0..4).map(|i| s.candidate(&format!("t{i}"), &format!("overlay {i}"))).collect();
+        let handles: Vec<_> = cands
+            .into_iter()
+            .map(|c| {
+                let cfg = cfg.clone();
+                std::thread::spawn(move || promote_candidate(&c, None, None, None, &cfg).map(|e| e.version_id).map_err(|e| e.to_string()))
+            })
+            .collect();
+        let mut ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+        let state = load_state(&cfg.overlays_root);
+        assert_eq!(state.history.len(), 4);
+        assert!(!cfg.overlays_root.join("store.lock").exists(), "the lock is released");
+    }
+
+    #[test]
+    fn rotation_keeps_the_version_a_rollback_would_restore() {
+        let s = Scratch::new("rotation");
+        let cfg = GateConfig { max_keep_versions: 2, ..s.cfg() };
+        let a = promote_candidate(&s.candidate("a", "overlay A"), None, None, None, &cfg).unwrap();
+        let b = promote_candidate(&s.candidate("b", "overlay B"), None, None, None, &cfg).unwrap();
+        // Rejected nights push A and B out of the newest two entries.
+        for i in 0..3 {
+            let bad = s.candidate(&format!("bad{i}"), "overlay BAD");
+            fs::write(bad.with_file_name("summary.json"), r#"{"best_tau": 0.0, "best_surr": 0.0}"#).unwrap();
+            promote_candidate(&bad, None, None, None, &cfg).unwrap();
+        }
+        assert!(PathBuf::from(&a.overlay_path).exists(), "the rollback target is kept");
+        assert!(PathBuf::from(&b.overlay_path).exists(), "the active version is kept");
+        rollback_overlay(&cfg.overlays_root).unwrap();
+        assert_eq!(s.active_bytes().as_deref(), Some("overlay A"));
+    }
+
+    #[test]
+    fn history_written_by_an_older_version_still_loads() {
+        let s = Scratch::new("old_history");
+        let root = s.0.join("overlays");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("active.json"),
+            r#"{"current_version": "v1", "current_overlay": "x", "updated_utc": "t", "history": [
+                {"version_id": "v1", "timestamp_utc": "t", "overlay_path": "x", "parent_version": null,
+                 "verdict": "PROMOTED", "gate_reason": "r", "best_tau": 0.8, "best_surr": 0.02,
+                 "canary_kl": 0.003, "bf16_within_kl": true, "note": ""}]}"#,
+        )
+        .unwrap();
+        let state = load_state(&root);
+        assert_eq!(state.current_version.as_deref(), Some("v1"));
+        assert!(state.history[0].checks.is_empty());
+    }
 }
