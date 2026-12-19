@@ -9,6 +9,9 @@ CONCURRENCY=4
 MAX_TOKENS=3072
 FULL=0
 KEEP_OVERLAY=0
+TRAIN_TASKS_OVERRIDE=""
+EVAL_TASKS_OVERRIDE=""
+LIMIT_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -20,8 +23,11 @@ while [[ $# -gt 0 ]]; do
     --max-tokens)   MAX_TOKENS="$2"; shift 2 ;;
     --full)         FULL=1; shift ;;
     --keep-overlay) KEEP_OVERLAY=1; shift ;;
+    --train-tasks)  TRAIN_TASKS_OVERRIDE="$2"; shift 2 ;;
+    --eval-tasks)   EVAL_TASKS_OVERRIDE="$2"; shift 2 ;;
+    --limit)        LIMIT_OVERRIDE="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 [--base-url URL] [--model NAME] [--model-dir DIR] [-G 4] [--concurrency 4] [--full] [--keep-overlay]"
+      echo "Usage: $0 [--base-url URL] [--model NAME] [--model-dir DIR] [-G 4] [--concurrency 4] [--full] [--keep-overlay] [--train-tasks F] [--eval-tasks F] [--limit N]"
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -42,13 +48,17 @@ MODEL_DIR_ABS="$(cd "$MODEL_DIR" && pwd)"
 OUT_DIR="$REPO_ROOT/runs/try_1night"
 mkdir -p "$OUT_DIR"
 
-TRAIN_TASKS="$REPO_ROOT/tasks/scale100_train.jsonl"
-EVAL_TASKS="$REPO_ROOT/tasks/scale100_test.jsonl"
+TRAIN_TASKS="${TRAIN_TASKS_OVERRIDE:-$REPO_ROOT/tasks/scale100_train.jsonl}"
+EVAL_TASKS="${EVAL_TASKS_OVERRIDE:-$REPO_ROOT/tasks/scale100_test.jsonl}"
 LIMIT=16
 MODE_DESC="QUICK demo (16 train / 16 test)"
 if [[ "$FULL" -eq 1 ]]; then
   LIMIT=0
   MODE_DESC="FULL scale100 (95 train / 48 test)"
+fi
+if [[ -n "$LIMIT_OVERRIDE" ]]; then
+  LIMIT="$LIMIT_OVERRIDE"
+  MODE_DESC="custom (limit=$LIMIT)"
 fi
 
 BEFORE_EVAL="$OUT_DIR/before_eval.jsonl"
