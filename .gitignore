@@ -3,6 +3,7 @@ data/
 overlays/
 reports/
 skills/
+runs/
 *.jsonl
 !tasks/*.jsonl
 !canaries/*.jsonl
