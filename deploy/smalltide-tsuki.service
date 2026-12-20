@@ -1,0 +1,32 @@
+[Unit]
+Description=SmallTide Qwen4 server for Tsuki and PiG
+Documentation=https://github.com/raspy135/SmallTide
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/cpatriaw/smalltide
+ExecStart=/home/cpatriaw/smalltide/target/release/smalltide-cli serve /home/cpatriaw/smalltide/.env.qwen4.dgx-spark.tsuki
+Restart=always
+RestartSec=10s
+RestartForceExitStatus=143 144
+TimeoutStopSec=30
+KillSignal=SIGTERM
+LimitNOFILE=1048576
+# Boot-time memory-race fix (2026-12-19): the GB10 OOM-killed the whole user
+# slice 6 min after boot while SmallTide was still mapping its ~52 GiB of
+# unified memory alongside the other boot services. Stagger the load and make
+# the server the last thing earlyoom touches.
+ExecStartPre=/bin/sleep 45
+OOMScoreAdjust=-500
+Environment=HOME=/home/cpatriaw
+Environment=PATH=/home/cpatriaw/.cargo/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CUDA_HOME=/usr/local/cuda
+Environment=SMALLTIDE_CUDA_ARCH=sm_121
+StandardOutput=append:/tmp/smalltide-tsuki.log
+StandardError=append:/tmp/smalltide-tsuki.log
+SyslogIdentifier=smalltide-tsuki
+
+[Install]
+WantedBy=default.target
